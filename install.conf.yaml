@@ -45,3 +45,7 @@
                 path: config/pip
         ~/.config/starship.toml:
                 path: config/starship.toml
+        ~/.pi/agent/keybindings.json:
+                path: config/pi/keybindings.json
+        ~/.pi/agent/themes:
+                path: config/pi/themes

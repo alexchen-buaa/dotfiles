@@ -3,6 +3,8 @@
 *.swp
 *~
 .nvimlog
+nvim.log
 AGENTS.md
 CLAUDE.md
 config/yazi/flavors/
+archive/
