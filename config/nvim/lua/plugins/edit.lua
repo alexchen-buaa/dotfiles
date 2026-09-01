@@ -31,6 +31,7 @@ return {
       vim.g.vimtex_quickfix_ignore_filters = { "Underfull", "Overfull", "specifier changed" }
       -- Disable delimiter matching for better performance
       vim.g.vimtex_matchparen_enabled = 0
+      vim.g.vimtex_format_enabled = 1
     end,
   },
 

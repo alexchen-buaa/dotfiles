@@ -16,3 +16,8 @@ vim.opt.signcolumn = "yes"
 vim.opt.isfname:append("@-@")
 vim.opt.updatetime = 250
 vim.opt.autoread = true
+
+-- Diff appearance
+vim.opt.fillchars:append({ diff = "⋅" })
+vim.opt.diffopt:append("algorithm:patience")
+vim.opt.diffopt:append("linematch:60")

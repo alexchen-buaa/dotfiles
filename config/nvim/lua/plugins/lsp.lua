@@ -17,7 +17,7 @@ return {
     config = function()
       require("mason-lspconfig").setup({
         ensure_installed = {
-          "pyright",
+          "pyrefly",
           "ruff",
           "bashls",
           "lua_ls",
@@ -64,24 +64,18 @@ return {
       })
 
       -- Enable language servers (uses nvim-lspconfig configs automatically)
-      vim.lsp.enable({ 'pyright', 'ruff', 'bashls', 'lua_ls', 'texlab' })
+      vim.lsp.enable({ 'pyrefly', 'ruff', 'bashls', 'lua_ls', 'texlab' })
 
-      vim.lsp.config('pyright', {
-        settings = {
-          pyright = {
-            disableOrganizeImports = true,
-          },
-          python = {
-            analysis = {
-              ignore = { '*' }
-            },
-          },
+      -- Pyrefly: IDE features only; diagnostics muted, ruff handles those
+      vim.lsp.config('pyrefly', {
+        handlers = {
+          ['textDocument/publishDiagnostics'] = function() end,
         },
       })
 
       local on_attach_ruff = function(client, _)
         if client.name == "ruff" then
-          -- Disable ruff hover in favor of pyright
+          -- Disable ruff hover in favor of pyrefly
           client.server_capabilities.hoverProvider = false
         end
       end

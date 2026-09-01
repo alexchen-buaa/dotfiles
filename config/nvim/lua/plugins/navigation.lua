@@ -91,6 +91,12 @@ return {
           find_files = {
             mappings = {
               i = {
+                ["<C-y>"] = function(prompt_bufnr) -- Yank path to clipboard
+                  local entry = action_state.get_selected_entry()
+                  actions.close(prompt_bufnr)
+                  vim.fn.setreg("+", entry.value)
+                  vim.notify("Yanked: " .. entry.value)
+                end,
                 ["<C-d>"] = function(prompt_bufnr) -- Diffsplit in find_files
                   local selection = action_state.get_selected_entry()
                   actions.close(prompt_bufnr)
@@ -113,7 +119,7 @@ return {
       modes = {
         -- Use native `f`, `F`, `t`, `T` motions
         char = { enabled = false },
-        search = { enabled = true },
+        search = { enabled = false },
       },
     },
     keys = {
@@ -187,6 +193,25 @@ return {
         max_width = 0.6,
         max_height = 0.6,
         border = "single",
+      },
+      keymaps = {
+        -- Diff the entry under the cursor against the buffer that was active
+        -- before oil was opened (mirrors <C-d> in telescope find_files)
+        ["<C-d>"] = {
+          desc = "Diff entry against pre-oil buffer",
+          callback = function()
+            local oil = require("oil")
+            local entry = oil.get_cursor_entry()
+            local dir = oil.get_current_dir()
+            if not (entry and dir) or require("oil.util").is_directory(entry) then
+              return vim.notify("Put the cursor on a file to diff", vim.log.levels.WARN)
+            end
+            -- Close oil first: it restores the window/buffer we came from, so the
+            -- diff pairs against it (also covers unsaved changes in that buffer)
+            oil.close()
+            vim.cmd("vert diffsplit " .. vim.fn.fnameescape(dir .. entry.name))
+          end,
+        },
       },
     },
     -- Optional dependencies

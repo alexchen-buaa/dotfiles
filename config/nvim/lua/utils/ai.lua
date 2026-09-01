@@ -3,8 +3,10 @@ local M = {}
 
 -- Copy an @file mention to the system clipboard.
 -- In visual mode, appends :L1-L2 (or :L1 for a single line). In normal mode, filename only.
-function M.mention()
-  local path = vim.fn.expand('%:.')
+function M.mention(opts)
+  opts = opts or {}
+
+  local path = vim.fn.expand(opts.absolute and '%:p' or '%:.')
   if path == '' then
     vim.notify('No file in current buffer', vim.log.levels.WARN)
     return
