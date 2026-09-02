@@ -49,3 +49,5 @@
                 path: config/pi/keybindings.json
         ~/.pi/agent/themes:
                 path: config/pi/themes
+        ~/.pi/agent/extensions/bash-highlight.ts:
+                path: config/pi/extensions/bash-highlight.ts
