@@ -5,7 +5,7 @@ Personal dotfiles for macOS, managed with [Dotbot](https://github.com/anishathal
 ## Installation
 
 ```bash
-git clone --recursive https://github.com/alexchen/dotfiles.git ~/.dotfiles
+git clone --recursive https://github.com/alexchen-buaa/dotfiles.git ~/.dotfiles
 cd ~/.dotfiles
 ./install
 ```
@@ -18,10 +18,14 @@ cd ~/.dotfiles
 ├── offload                 # Convert symlinks → real files (remove from repo)
 ├── install.conf.yaml       # Dotbot symlink configuration
 │
+├── clashctl                # Proxy CLI for clash/mihomo (cl, proxy)
+├── check-updates           # Read-only pending-update report
+│
 ├── config/
 │   ├── alacritty/          # Terminal emulator (TOML)
 │   ├── ghostty/            # Terminal emulator
 │   ├── nvim/               # Neovim editor (Lua config, lazy.nvim)
+│   ├── pi/                 # pi coding agent (keybindings, theme, extensions)
 │   ├── pip/                # Python package manager
 │   ├── starship.toml       # Shell prompt
 │   ├── tmuxthemes/         # Tmux themes
@@ -53,8 +57,8 @@ cd ~/.dotfiles
 - Tool integrations (fzf, zoxide, yazi, conda)
 
 **Editor** (Neovim)
-- lazy.nvim plugin manager (~25 plugins)
-- LSP support (pyright, ruff, lua_ls, texlab, bashls)
+- lazy.nvim plugin manager (~30 plugins)
+- LSP support (pyrefly, ruff, lua_ls, texlab, bashls)
 - Key: `<leader> = ,`
 
 **Terminal**
@@ -67,6 +71,11 @@ cd ~/.dotfiles
 - zoxide (smart cd)
 - yazi (file manager)
 - fzf (fuzzy finder)
+- clashctl (proxy CLI for clash/mihomo: `cl` alias, `proxy` env wrapper)
+- check-updates (pending brew/nvim/pi updates, read-only)
+
+**Coding agent** (pi)
+- Keybindings, Gruvbox-dark theme, bash syntax-highlight extension
 
 ## Usage
 
