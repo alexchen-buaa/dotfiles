@@ -13,7 +13,18 @@ alias tldr='tldr -t base16'
 alias cp='cp -i'
 alias mv='mv -i'
 
+# clashctl shorthand
+alias cl='clashctl'
+
 ## Functions
+
+# clashctl - toggle proxy env vars for THIS shell
+function proxy() {
+	case "${1:-}" in
+		on | off) eval "$(clashctl term "$1")" ;;
+		*) clashctl term "${1:-status}" ;;
+	esac
+}
 
 # yazi - change directory on exit
 function y() {

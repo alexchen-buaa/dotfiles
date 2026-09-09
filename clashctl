@@ -1,0 +1,589 @@
+#!/usr/bin/env bash
+# clashctl — CLI replacement for the ClashX GUI, engine-agnostic.
+#
+# Talks to the clash/mihomo controller REST API (works against ClashX's
+# embedded core and a standalone mihomo alike) for everything
+# proxy-related; only lifecycle (start/stop) and system-proxy toggling are
+# per-backend. Read-mostly; the mutating commands are exactly the ones you'd
+# expect: start/stop/restart, mode, select, sysproxy.
+#
+# Usage: clashctl <command> [args]
+#   status                 engine, version, mode, groups, current node, sysproxy
+#   backend [name]         show or switch engine adapter (clashx | mihomo)
+#   start | stop | restart lifecycle via the active backend; sysproxy follows
+#                          (on at start, off at stop — pass --no-sysproxy to opt out)
+#   mode [rule|global|direct]   show or switch proxy mode
+#   groups                 list proxy groups
+#   nodes [group] [--top N] list nodes (current marked, last delay shown);
+#                          --top N shows the N fastest by latency (default 10)
+#   pick [group] [node]    switch node (fzf picker with latencies when node omitted)
+#   ping [node]            latency-test one node (default: current)
+#   bench [group] [--top N] [--time S]
+#                          latency-test a whole group, streaming results as they
+#                          land until N shown (default 10) or S elapsed (default
+#                          1s); the rest keep testing in background (--wait
+#                          blocks for all, sorted; 0 disables a budget)
+#   sysproxy [on|off]      show or toggle macOS system proxy (sudo only if needed)
+#   term [on|off]           proxy env vars for THIS shell — use the `proxy`
+#                          wrapper from config/zsh/tools.zsh, or quote it:
+#                          eval "$(clashctl term on)"
+# 
+# Env overrides: CLASHCTL_BACKEND, CLASHCTL_API, CLASHCTL_SECRET.
+
+set -uo pipefail
+
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/clashctl"
+MIHOMO_CONF="${XDG_CONFIG_HOME:-$HOME/.config}/mihomo/config.yaml"
+TEST_URL="http://cp.cloudflare.com/generate_204"
+BACKEND="" API_URL="" API_SECRET=""
+
+# Colors (disabled when piped or NO_COLOR).
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  c_ok=$'\e[32m'; c_stale=$'\e[33m'; c_dim=$'\e[2m'; c_r=$'\e[0m'
+else
+  c_ok=''; c_stale=''; c_dim=''; c_r=''
+fi
+
+die()  { printf '%serror:%s %s\n' "$c_stale" "$c_r" "$*" >&2; exit 1; }
+hint() { printf '  %s%s%s\n' "$c_dim" "$1" "$c_r"; }
+
+# --- backend & api resolution -------------------------------------------------
+
+detect_backend() {
+  pgrep -x ClashX >/dev/null 2>&1 && { echo clashx; return; }
+  pgrep -x mihomo >/dev/null 2>&1 && { echo mihomo; return; }
+  [ -d /Applications/ClashX.app ] && { echo clashx; return; }
+  command -v mihomo >/dev/null 2>&1 && { echo mihomo; return; }
+  echo clashx
+}
+
+resolve_backend() {
+  BACKEND="${CLASHCTL_BACKEND:-}"
+  if [ -z "$BACKEND" ] && [ -f "$STATE_DIR/backend" ]; then
+    BACKEND=$(cat "$STATE_DIR/backend" 2>/dev/null)
+  fi
+  [ "$BACKEND" = "clashx" ] || [ "$BACKEND" = "mihomo" ] || BACKEND=$(detect_backend)
+}
+
+engine_running() {
+  case "$BACKEND" in
+    clashx) pgrep -x ClashX  >/dev/null 2>&1 ;;
+    mihomo) pgrep -x mihomo >/dev/null 2>&1 ;;
+  esac
+}
+
+resolve_api() {
+  resolve_backend
+  API_URL="${CLASHCTL_API:-}"
+  API_SECRET="${CLASHCTL_SECRET:-}"
+  if [ -z "$API_URL" ]; then
+    local port=9090
+    case "$BACKEND" in
+      clashx)
+        port=$(defaults read com.west2online.ClashX apiPort 2>/dev/null) || port=9090
+        [ -n "$API_SECRET" ] || API_SECRET=$(defaults read com.west2online.ClashX api-secret 2>/dev/null) || API_SECRET=""
+        ;;
+      mihomo)
+        if [ -f "$MIHOMO_CONF" ]; then
+          local ec sec
+          ec=$(grep -E '^external-controller:' "$MIHOMO_CONF" | tail -n1 | sed 's/.*://' | tr -d " '\"")
+          sec=$(grep -E '^secret:' "$MIHOMO_CONF" | tail -n1 | sed 's/.*://' | tr -d " '\"")
+          port=${ec##*:}; [ -n "$port" ] || port=9090
+          [ -n "$API_SECRET" ] || API_SECRET=$sec
+        fi
+        ;;
+    esac
+    API_URL="http://127.0.0.1:${port:-9090}"
+  fi
+  export CLASHCTL_API="$API_URL" CLASHCTL_SECRET="$API_SECRET" CLASHCTL_BACKEND="$BACKEND"
+}
+
+api() {  # api <method> <path> [json] — raw curl for the bash-side commands
+  local method=$1 path=$2 data=${3:-}
+  local args=(-s -m 8 -X "$method" -H "Authorization: Bearer $API_SECRET")
+  [ -n "$data" ] && args+=(-H 'Content-Type: application/json' -d "$data")
+  curl "${args[@]}" "$API_URL$path"
+}
+
+# --- python driver (JSON-heavy commands) ----------------------------------------
+# Env: CLASHCTL_API/SECRET/BACKEND, colors. Args: subcommand + params.
+
+py() {
+  C_OK="$c_ok" C_STALE="$c_stale" C_DIM="$c_dim" C_R="$c_r" \
+  CLASHCTL_API="$API_URL" CLASHCTL_SECRET="$API_SECRET" CLASHCTL_BACKEND="$BACKEND" \
+  python3 - "$@" <<'PY'
+import concurrent.futures, json, os, sys, time, urllib.error, urllib.parse, urllib.request
+
+API = os.environ['CLASHCTL_API']
+SECRET = os.environ.get('CLASHCTL_SECRET', '')
+TEST_URL = 'http://cp.cloudflare.com/generate_204'
+ok_c, warn, dim, rst = (os.environ.get(k, '') for k in ('C_OK', 'C_STALE', 'C_DIM', 'C_R'))
+
+def req(method, path, data=None):
+    r = urllib.request.Request(API + path, method=method)
+    if SECRET:
+        r.add_header('Authorization', 'Bearer ' + SECRET)
+    body = None
+    if data is not None:
+        body = json.dumps(data).encode()
+        r.add_header('Content-Type', 'application/json')
+    try:
+        with urllib.request.urlopen(r, body, timeout=8) as resp:
+            txt = resp.read().decode()
+            return resp.status, (json.loads(txt) if txt else None)
+    except urllib.error.HTTPError as e:
+        return e.code, None
+    except Exception as e:
+        sys.stderr.write('%sapi unreachable:%s %s\n' % (warn, rst, e))
+        sys.exit(3)
+
+def q(s): return urllib.parse.quote(str(s), safe='')
+
+def proxies(): return req('GET', '/proxies')[1]['proxies']
+
+def groups(ps=None):
+    ps = ps if ps is not None else proxies()
+    return dict((n, p) for n, p in ps.items()
+                if p.get('type') in ('Selector', 'URLTest', 'Fallback', 'LoadBalance'))
+
+def main_group(gs=None):
+    gs = gs if gs is not None else groups()
+    for cand in ('Proxy', 'PROXY', '节点选择', '手动选择', '手动切换'):
+        if cand in gs:
+            return cand
+    sels = [n for n, p in gs.items() if p.get('type') == 'Selector' and n != 'GLOBAL']
+    return sels[0] if sels else (list(gs)[0] if gs else 'GLOBAL')
+
+def last_delay(p):
+    h = p.get('history') or []
+    return h[-1]['delay'] if h and h[-1].get('delay', 0) > 0 else None
+
+def delay_str(ms):
+    if ms is None:
+        return dim + '-' + rst
+    col = ok_c if ms < 300 else (warn if ms < 800 else '')
+    return '%s%d ms%s' % (col, ms, rst)
+
+def group_arg(argv, i):
+    if len(argv) > i and argv[i] and argv[i] != '-':
+        return argv[i]
+    return main_group()
+
+# NOTE: argv[0] is the subcommand name; user args start at argv[1].
+
+def listen_txt(cfg):
+    m = cfg.get('mixed-port') or 0
+    p = cfg.get('port') or 0
+    s = cfg.get('socks-port') or 0
+    if m:
+        return 'mixed 127.0.0.1:%d' % m
+    return 'http 127.0.0.1:%s · socks 127.0.0.1:%s' % (p or '-', s or '-')
+
+def cmd_status(argv=None):
+    code, ver = req('GET', '/version')
+    code, cfg = req('GET', '/configs')
+    ps = proxies()
+    gs = groups(ps)
+    mg = main_group(gs)
+    now = gs[mg].get('now', '-') if mg in gs else '-'
+    print('%sengine:%s  %s (%s)' % (dim, rst, os.environ.get('CLASHCTL_BACKEND', '?'), (ver or {}).get('version', '?')))
+    print('%smode:%s     %s' % (dim, rst, cfg.get('mode', '?')))
+    print('%slisten:%s   %s' % (dim, rst, listen_txt(cfg)))
+    gtxt = ' · '.join('%s (%d)' % (n, len(p.get('all', []))) for n, p in sorted(gs.items()))
+    print('%sgroups:%s   %s' % (dim, rst, gtxt))
+    print('%scurrent:%s %s %s→%s %s' % (dim, rst, mg, dim, rst, now))
+
+def cmd_groups(argv=None):
+    ps = proxies()
+    mg = main_group(groups(ps))
+    for n, p in sorted(groups(ps).items()):
+        mark = '·' if n == mg else ' '
+        print('%s %s%-18s%s %d nodes, now: %s' % (mark, '', n, rst, len(p.get('all', [])), p.get('now', '-')))
+
+def cmd_nodes(argv):
+    g, topn = None, None
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ('--top', '-n'):
+            if i + 1 < len(args) and args[i + 1].isdigit():
+                topn = int(args[i + 1]); i += 1
+            else:
+                topn = 10
+        elif g is None and a and a != '-':
+            g = a
+        i += 1
+    g = g or main_group()
+    ps = proxies()
+    if g not in ps:
+        sys.stderr.write('no such group: %s\n' % g); sys.exit(2)
+    grp = ps[g]
+    now = grp.get('now')
+    names = list(grp.get('all', []))
+    if topn:  # --top N: N fastest by last latency, untested sink to the bottom
+        def latency(m):
+            d = last_delay(ps.get(m, {}))
+            return (d is None, d or 0)
+        names = sorted(names, key=latency)[:topn]
+        if names and latency(names[0])[0]:
+            sys.stderr.write('%sno latency data yet — run: clashctl bench%s\n' % (dim, rst))
+    head = ('top %d of %d' % (topn, len(grp.get('all', [])))) if topn \
+        else ('%d nodes' % len(grp.get('all', [])))
+    print('%s#%s %s — %s, current: %s' % (dim, rst, g, head, now or '-'))
+    for n in names:
+        mark = '%s●%s' % (ok_c, rst) if n == now else ' '
+        print(' %s %-42s %s' % (mark, n, delay_str(last_delay(ps.get(n, {})))))
+
+def cmd_ping(argv):
+    node = argv[1] if len(argv) > 1 and argv[1] != '-' else None
+    if not node:
+        mg = main_group()
+        node = groups()[mg].get('now')
+    code, r = req('GET', '/proxies/%s/delay?timeout=5000&url=%s' % (q(node), q(TEST_URL)))
+    if code == 200 and r:
+        print('%s  %s%s: %s' % ('', node, '', delay_str(r.get('delay'))))
+    else:
+        sys.stderr.write('%s  %s: timeout/error%s\n' % (warn, node, rst)); sys.exit(1)
+
+def cmd_bench(argv):
+    g, topn, tmax, wait = None, None, None, False
+    args = argv[1:]
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ('--top', '-n') and i + 1 < len(args) and args[i + 1].isdigit():
+            topn = int(args[i + 1]); i += 1
+        elif a in ('--time', '-t') and i + 1 < len(args):
+            try:
+                tmax = float(args[i + 1]); i += 1
+            except ValueError:
+                pass
+        elif a in ('--wait', '-w'):
+            wait = True
+        elif g is None and a and a != '-':
+            g = a
+        i += 1
+    if wait:
+        topn = 0 if topn is None else topn  # everything, unless --top says else
+        tmax = 0
+    else:
+        topn = 10 if topn is None else topn
+        tmax = 1.0 if tmax is None else tmax
+    g = g or main_group()
+    ps = proxies()
+    if g not in ps:
+        sys.stderr.write('no such group: %s\n' % g); sys.exit(2)
+    grp = ps[g]
+    now = grp.get('now')
+    members = list(grp.get('all', []))
+
+    def test(m):
+        c, r = req('GET', '/proxies/%s/delay?timeout=5000&url=%s' % (q(m), q(TEST_URL)))
+        return m, ((r or {}).get('delay') if c == 200 else None)
+
+    ex = concurrent.futures.ThreadPoolExecutor(max(len(members), 1))
+    futs = [ex.submit(test, m) for m in members]
+    if wait:
+        res = [f.result() for f in futs]
+        ex.shutdown(wait=True)
+        res.sort(key=lambda t: (t[1] is None, t[1] or 0))
+        shown = res[:topn] if topn else res
+        scope = ('top %d of %d' % (topn, len(res))) if topn else ('%d nodes' % len(res))
+        print('%s#%s %s — %s, current: %s' % (dim, rst, g, scope, now or '-'))
+        for m, d in shown:
+            print(' %s %-42s %s' % ('●' if m == now else ' ', m, delay_str(d)))
+        return
+    # All tests launch at once, so completion order is (roughly) latency order:
+    # the first results to arrive ARE the fastest nodes. Print until a budget
+    # is hit, then bail — the core finishes the in-flight tests server-side
+    # and records them in each node's history, so `nodes` / `pick` see the rest.
+    print('%s#%s %s — %d nodes, current: %s' % (dim, rst, g, len(members), now or '-'), flush=True)
+    t0 = time.time()
+    shown = 0
+    try:
+        for f in concurrent.futures.as_completed(futs):
+            m, d = f.result()
+            print(' %s %-42s %s' % ('●' if m == now else ' ', m, delay_str(d)), flush=True)
+            shown += 1
+            if (topn and shown >= topn) or (tmax and time.time() - t0 >= tmax):
+                break
+    except KeyboardInterrupt:
+        pass
+    if shown < len(members):
+        print('%s… %d more still testing in background — see: clashctl nodes%s'
+              % (dim, len(members) - shown, rst), flush=True)
+    sys.stdout.flush()
+    os._exit(0)  # skip thread joins; the core completes the abandoned tests
+
+def cmd_mode(argv):
+    if len(argv) > 1:
+        req('PUT', '/configs', {'mode': argv[1]})
+    code, cfg = req('GET', '/configs')
+    print(cfg.get('mode', '?'))
+
+def cmd_pick(argv):
+    g = group_arg(argv, 1)
+    node = argv[2] if len(argv) > 2 else '-'
+    if node == '-':
+        sys.stderr.write('node required\n'); sys.exit(2)
+    code, _ = req('PUT', '/proxies/%s' % q(g), {'name': node})
+    now = proxies()[g].get('now')
+    if now == node:
+        print('%s%s%s → %s' % (ok_c, g, rst, now))
+    else:
+        sys.stderr.write('%sselect failed (http %s)%s\n' % (warn, code, rst)); sys.exit(1)
+
+def cmd_list(argv):
+    g = group_arg(argv, 1)
+    ps = proxies()
+    grp = ps[g]
+    def sort_key(n):
+        d = last_delay(ps.get(n, {}))
+        return (d is None, d or 0)  # untested entries sink to the bottom
+    for n in sorted(grp.get('all', []), key=sort_key):
+        d = last_delay(ps.get(n, {}))
+        cur = ' ●' if n == grp.get('now') else ''
+        print('%s\t%s%s' % (n, ('%d ms' % d) if d else '-', cur))
+
+def cmd_port(argv=None):
+    cfg = req('GET', '/configs')[1]
+    for k in ('mixed-port', 'port', 'socks-port'):
+        v = cfg.get(k) or 0
+        if v:
+            print(v)
+            return
+    print('')
+
+cmds = {'status': cmd_status, 'groups': cmd_groups, 'nodes': cmd_nodes,
+        'ping': cmd_ping, 'bench': cmd_bench, 'mode': cmd_mode,
+        'pick': cmd_pick, 'list': cmd_list, 'port': cmd_port}
+sys.argv or sys.exit(2)
+cmds[sys.argv[1]](sys.argv[1:]) if sys.argv[1] in cmds else sys.exit(2)
+PY
+}
+
+# --- lifecycle -------------------------------------------------------------------
+
+wait_api() {
+  local i
+  for i in $(seq 1 30); do
+    api GET /version >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+cmd_start() {
+  local no_sysproxy=0
+  [ "${1:-}" = "--no-sysproxy" ] && no_sysproxy=1
+  resolve_api
+  if engine_running; then die "$BACKEND already running"; fi
+  case "$BACKEND" in
+    clashx) open -a ClashX ;;
+    mihomo)
+      if brew services list 2>/dev/null | grep -q '^mihomo'; then
+        brew services run mihomo
+      elif command -v mihomo >/dev/null; then
+        nohup mihomo -d "$(dirname "$MIHOMO_CONF")" >/dev/null 2>&1 &
+      else
+        die "mihomo not installed (brew install mihomo)"
+      fi
+      ;;
+  esac
+  if wait_api; then
+    printf '%sstarted:%s %s — api %s\n' "$c_ok" "$c_r" "$BACKEND" "$API_URL"
+    if [ "$no_sysproxy" = 0 ]; then
+      cmd_sysproxy on || hint "sysproxy left unchanged (networksetup failed)"
+      hint 'note: this shell itself is not proxied — run: proxy on'
+    fi
+  else
+    die "$BACKEND started but api never answered on $API_URL"
+  fi
+}
+
+cmd_stop() {
+  local no_sysproxy=0
+  [ "${1:-}" = "--no-sysproxy" ] && no_sysproxy=1
+  resolve_api
+  engine_running || die "$BACKEND not running"
+  # drop the system proxy first — no window where it points at a dead port
+  if [ "$no_sysproxy" = 0 ]; then
+    cmd_sysproxy off
+  fi
+  case "$BACKEND" in
+    clashx) osascript -e 'tell application "ClashX" to quit' ;;
+    mihomo)
+      if brew services list 2>/dev/null | grep -q '^mihomo'; then
+        brew services stop mihomo
+      else
+        pkill -x mihomo
+      fi
+      ;;
+  esac
+  printf '%sstopped:%s %s\n' "$c_ok" "$c_r" "$BACKEND"
+}
+
+cmd_restart() { cmd_stop || true; sleep 1; cmd_start; }
+
+# --- system proxy ------------------------------------------------------------------
+
+sysproxy_state() {  # prints "on -> host:port" or "off"
+  local p host port
+  p=$(scutil --proxy 2>/dev/null)
+  if [ "$(awk '/HTTPEnable/{print $3}' <<<"$p")" = 1 ]; then
+    host=$(awk '/HTTPProxy/{print $3}' <<<"$p"); port=$(awk '/HTTPPort/{print $3}' <<<"$p")
+    echo "on -> $host:$port"
+  else
+    echo off
+  fi
+}
+
+network_services() {  # enabled services, one per line
+  networksetup -listallnetworkservices 2>/dev/null | tail -n +2 | grep -v '^\*'
+}
+
+ns() {  # networksetup without sudo; escalate only if the plain call fails
+  local out
+  out=$(networksetup "$@" 2>&1) && return 0
+  out=$(sudo networksetup "$@" </dev/null 2>&1) && return 0
+  printf '%s\n' "$out" >&2
+  return 1
+}
+
+cmd_sysproxy() {
+  local action=${1:-status} port svc
+  case "$action" in
+    status)
+      printf '%ssysproxy:%s %s\n' "$c_dim" "$c_r" "$(sysproxy_state)"
+      return 0
+      ;;
+    on)
+      resolve_api || true
+      port=$(py port 2>/dev/null)
+      case "$port" in ''|0|*[!0-9]*) port=7890 ;; esac  # sane numeric port or default
+      while read -r svc; do
+        ns -setwebproxy "$svc" 127.0.0.1 "$port"
+        ns -setsecurewebproxy "$svc" 127.0.0.1 "$port"
+        ns -setsocksfirewallproxy "$svc" 127.0.0.1 "$port"
+      done < <(network_services)
+      printf '%ssysproxy:%s on -> 127.0.0.1:%s\n' "$c_ok" "$c_r" "$port"
+      ;;
+    off)
+      while read -r svc; do
+        ns -setwebproxystate "$svc" off
+        ns -setsecurewebproxystate "$svc" off
+        ns -setsocksfirewallproxystate "$svc" off
+      done < <(network_services)
+      printf '%ssysproxy:%s off\n' "$c_ok" "$c_r"
+      ;;
+    *) die "usage: clashctl sysproxy [on|off]" ;;
+  esac
+}
+
+# --- terminal env (this shell) -------------------------------------------------
+
+cmd_term() {  # prints shell code; meant to be eval'd by the zsh wrapper
+  local action=${1:-status} port
+  case "$action" in
+    on)
+      resolve_api
+      if engine_running; then
+        port=$(py port 2>/dev/null)
+        case "$port" in ''|0|*[!0-9]*) port=7890 ;; esac
+      else
+        port=7890
+        printf 'note: engine not running — env points at a dead port\n' >&2
+      fi
+      # stdout stays pure shell code (safe to eval); messages go to stderr.
+      # Values are literal, not $http_proxy refs, so even an unquoted
+      # `eval $(clashctl term on)` sets every var correctly.
+      printf 'export http_proxy="http://127.0.0.1:%s" HTTP_PROXY="http://127.0.0.1:%s"\n' "$port" "$port"
+      printf 'export https_proxy="http://127.0.0.1:%s" HTTPS_PROXY="http://127.0.0.1:%s"\n' "$port" "$port"
+      printf 'export all_proxy="socks5h://127.0.0.1:%s" ALL_PROXY="socks5h://127.0.0.1:%s"\n' "$port" "$port"
+      printf 'export no_proxy="localhost,127.0.0.1,::1" NO_PROXY="localhost,127.0.0.1,::1"\n'
+      printf 'proxy env: on -> 127.0.0.1:%s (this shell)\n' "$port" >&2
+      ;;
+    off)
+      printf 'unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY\n'
+      printf 'proxy env: off (this shell)\n' >&2
+      ;;
+    status)
+      if [ -n "${http_proxy:-}${https_proxy:-}${all_proxy:-}" ]; then
+        printf 'term env: on (%s)\n' "${http_proxy:-${all_proxy:-set}}"
+      else
+        printf 'term env: off\n'
+      fi
+      ;;
+    *) die "usage: clashctl term [on|off]" ;;
+  esac
+}
+
+# --- backend command ------------------------------------------------------------
+
+cmd_backend() {
+  resolve_backend
+  if [ -n "${1:-}" ]; then
+    [ "$1" = "clashx" ] || [ "$1" = "mihomo" ] || die "backend must be clashx or mihomo"
+    mkdir -p "$STATE_DIR"
+    printf '%s' "$1" > "$STATE_DIR/backend"
+    BACKEND=$1
+    printf '%sbackend:%s %s\n' "$c_ok" "$c_r" "$BACKEND"
+  fi
+  printf '%sbackend:%s %s' "$c_dim" "$c_r" "$BACKEND"
+  engine_running && printf ' %s(running)%s' "$c_ok" "$c_r" || printf ' %s(stopped)%s' "$c_stale" "$c_r"
+  printf '\n'
+  [ -d /Applications/ClashX.app ] && hint 'clashx: installed (/Applications/ClashX.app)'
+  command -v mihomo >/dev/null 2>&1 && hint 'mihomo: installed ('"$(command -v mihomo)"')'
+  hint "switch with: clashctl backend <clashx|mihomo>"
+}
+
+# --- dispatch ----------------------------------------------------------------------
+
+usage() { sed -n 's/^# //p' "$0" | sed -n '/^Usage:/,/^$/p'; }
+
+cmd_status() {
+  resolve_api
+  if ! engine_running; then
+    printf '%sengine:%s  %s %s(not running — clashctl start)%s\n' "$c_dim" "$c_r" "$BACKEND" "$c_stale" "$c_r"
+  else
+    py status || exit $?
+  fi
+  cmd_sysproxy status
+}
+
+cmd_pick() {
+  resolve_api
+  local g=${1:--} node=${2:-}
+  if [ -z "$node" ]; then
+    command -v fzf >/dev/null 2>&1 || die "node required (or install fzf for interactive selection)"
+    node=$(py list "$g" | fzf --height '~50%' --prompt 'node> ') || exit 0
+    node=${node%%$'\t'*}   # strip the latency column shown in the picker
+    node=${node%%$'\t'*}   # strip the latency column shown in the picker
+  fi
+  py pick "$g" "$node"
+}
+
+main() {
+  local cmd=${1:-}
+  [ -n "$cmd" ] || { usage; exit 2; }
+  case "$cmd" in
+    -h|--help) usage; exit 0 ;;
+    status)    cmd_status ;;
+    backend)   shift; cmd_backend "$@" ;;
+    start|stop|restart) shift; "cmd_$cmd" "$@" ;;
+    sysproxy)  shift; cmd_sysproxy "$@" ;;
+    term)      shift; cmd_term "$@" ;;
+    mode)      resolve_api; shift; py mode "$@" ;;
+    groups|nodes|ping|bench)
+      resolve_api
+      engine_running || die "$BACKEND not running (clashctl start)"
+      shift
+      py "$cmd" "$@"
+      ;;
+    pick)      shift; cmd_pick "$@" ;;
+    *)         usage; exit 2 ;;
+  esac
+}
+
+main "$@"

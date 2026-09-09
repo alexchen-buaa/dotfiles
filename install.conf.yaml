@@ -51,3 +51,9 @@
                 path: config/pi/themes
         ~/.pi/agent/extensions/bash-highlight.ts:
                 path: config/pi/extensions/bash-highlight.ts
+        ~/.local/bin/check-updates:
+                path: check-updates
+                create: true
+        ~/.local/bin/clashctl:
+                path: clashctl
+                create: true

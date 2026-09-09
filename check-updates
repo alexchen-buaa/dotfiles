@@ -1,0 +1,465 @@
+#!/usr/bin/env bash
+# check-updates — report pending updates for the tools managed by these dotfiles.
+#
+# Read-only by design: this script never installs or upgrades anything. It
+# refreshes Homebrew's metadata ('brew update' only fetches taps/API caches,
+# never installed packages), reads local state, and queries Homebrew /
+# GitHub / the npm registry to compare versions, then prints what an update
+# would look like.
+#
+# Usage: check-updates [-q|--quiet] [--no-nvim]
+#   -q, --quiet   print only outdated items and the summary
+#   --no-nvim     skip the nvim lazy-lock.json check (:Lazy shows the same)
+#
+# Exit code: 0 = everything current, 1 = outdated items found, 2 = usage error.
+
+set -uo pipefail
+
+source_path="${BASH_SOURCE[0]}"
+while [ -L "$source_path" ]; do  # resolve symlink (e.g. ~/.local/bin/check-updates)
+  target=$(readlink "$source_path")
+  case "$target" in
+    /*) source_path=$target ;;
+    *)  source_path="$(dirname "$source_path")/$target" ;;
+  esac
+done
+REPO_DIR="$(cd "$(dirname "$source_path")" && pwd -P)"
+quiet=0
+check_nvim=1
+for arg in "$@"; do
+  case "$arg" in
+    -q|--quiet)  quiet=1 ;;
+    --no-nvim)   check_nvim=0 ;;
+    -h|--help)   printf 'usage: check-updates [-q|--quiet] [--no-nvim]\n'; exit 0 ;;
+    *) printf 'usage: %s [-q|--quiet] [--no-nvim]\n' "$0" >&2; exit 2 ;;
+  esac
+done
+TOTAL_SECTIONS=$((5 + check_nvim))  # brew, npm, harnesses, antidote, [nvim], dotbot
+progress=0
+[ -t 2 ] && [ "$quiet" = 0 ] && progress=1  # live bar during the nvim sweep
+
+# Tools these dotfiles manage configs for.
+# Keep in sync with README.md ("What's Managed") and config/zsh/*.
+BREW_FORMULAE=(antidote eza fzf gh mihomo neovim ripgrep starship tmux yazi zoxide)
+BREW_CASKS=(alacritty ghostty)
+NPM_GLOBALS=(tldr)
+# Agent harnesses (claude code, codex, opencode, pi) are auto-detected by
+# install method in check_agent_harnesses below.
+LAZY_LOCK="$REPO_DIR/config/nvim/lazy-lock.json"
+LAZY_CLONES="${XDG_DATA_HOME:-$HOME/.local/share}/nvim/lazy"
+ANTIDOTE_CACHE="${XDG_CACHE_HOME:-$HOME/Library/Caches}/antidote"
+DOTBOT_REMOTE="https://github.com/anishathalye/dotbot.git"
+
+# Colors: green = current, yellow = outdated, red = broken, dim = hints.
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  c_hdr=$'\e[1;36m'; c_ok=$'\e[32m'; c_stale=$'\e[33m'
+  c_err=$'\e[31m'; c_dim=$'\e[2m'; c_r=$'\e[0m'
+else
+  c_hdr=''; c_ok=''; c_stale=''; c_err=''; c_dim=''; c_r=''
+fi
+
+have_stale=0
+# Per-group collectors for the composed update commands printed at the end.
+stale_brew_formulae=()
+stale_brew_casks=()
+stale_npm_pkgs=()
+stale_antidote=0
+stale_lazy=0
+stale_dotbot_tag=""
+stale_opencode=0
+stale_pi=0
+
+sec_no=0
+header()       { sec_no=$((sec_no + 1)); printf '\n%s== [%d/%d] %s ==%s\n' "$c_hdr" "$sec_no" "$TOTAL_SECTIONS" "$1" "$c_r"; }
+plain_header() { printf '\n%s== %s ==%s\n' "$c_hdr" "$1" "$c_r"; }
+ok()      { [ "$quiet" = 1 ] || printf '  %s ok %s   %s\n' "$c_ok" "$c_r" "$1"; }
+stale()   { have_stale=1; printf '  %sSTALE%s  %s\n' "$c_stale" "$c_r" "$1"; }
+unknown() { printf '  %s ?? %s   %s\n' "$c_dim" "$c_r" "$1"; }
+hint()    { printf '  %s      %s%s\n' "$c_dim" "$1" "$c_r"; }
+
+# --- proxy auto-detection ------------------------------------------------------
+
+# GitHub lookups fail without a proxy on some networks. If the environment
+# already exports one, keep it; otherwise fall back to the macOS system proxy
+# (what ClashX's "Set as system proxy" configures), so the script also works
+# from launchd/cron shells that lack the interactive env.
+detect_proxy() {
+  [ -n "${http_proxy:-}${https_proxy:-}${all_proxy:-}${HTTP_PROXY:-}${HTTPS_PROXY:-}${ALL_PROXY:-}" ] && return 0
+  command -v scutil &>/dev/null || return 0
+  local p host port scheme
+  p=$(scutil --proxy 2>/dev/null) || return 0
+  if [ "$(awk '/HTTPEnable/{print $3}' <<<"$p")" = 1 ]; then
+    host=$(awk '/HTTPProxy/{print $3}' <<<"$p"); port=$(awk '/HTTPPort/{print $3}' <<<"$p"); scheme=http
+  elif [ "$(awk '/SOCKSEnable/{print $3}' <<<"$p")" = 1 ]; then
+    host=$(awk '/SOCKSProxy/{print $3}' <<<"$p"); port=$(awk '/SOCKSPort/{print $3}' <<<"$p"); scheme=socks5h
+  else
+    return 0
+  fi
+  [ -n "$host" ] && [ -n "$port" ] || return 0
+  export http_proxy="$scheme://$host:$port" https_proxy="$scheme://$host:$port" all_proxy="$scheme://$host:$port"
+  [ "$quiet" = 1 ] || printf '%sproxy: using system proxy %s://%s:%s%s\n' "$c_dim" "$scheme" "$host" "$port" "$c_r"
+}
+
+# --- shared per-item helpers ---------------------------------------------------
+
+cask_installed_version() {  # $1 = cask name -> installed version, empty if absent
+  ls "$(brew --caskroom 2>/dev/null)/$1" 2>/dev/null | tail -n1
+}
+
+# Check one cask; appends to stale_brew_casks when outdated so the composed
+# 'brew upgrade --cask' line includes it. Returns 1 when not installed, so
+# callers can fall back to other install methods.
+check_one_cask() {  # $1 = cask name, $2 = display label (default: $1)
+  local name=$1 label=${2:-$1} ver line
+  ver=$(cask_installed_version "$name")
+  [ -n "$ver" ] || return 1
+  line=$(brew outdated --verbose --cask "$name" 2>/dev/null || true)
+  if [ -n "$line" ]; then
+    stale "$line"
+    stale_brew_casks+=("$name")
+  else
+    ok "$label $ver (cask)"
+  fi
+  return 0
+}
+
+npm_installed_ver() {  # $1 = package, $2 = 'npm ls -g' listing -> version or empty
+  grep -F "$1@" <<<"$2" 2>/dev/null | awk -F'@' '{print $NF}' | head -n1
+}
+
+# Report one npm package against a batch 'npm outdated -g' result; appends to
+# stale_npm_pkgs when outdated so the composed 'npm install -g' line includes it.
+report_npm_row() {  # $1 = package, $2 = outdated rows, $3 = display label, $4 = 'npm ls -g' listing
+  local line ver
+  line=$(grep -E "^$1[[:space:]]" <<<"$2")
+  if [ -n "$line" ]; then
+    stale "$3 $(awk '{print "(" $2 ") < " $4}' <<<"$line")"
+    stale_npm_pkgs+=("$1")
+  else
+    ver=$(npm_installed_ver "$1" "${4:-}")
+    ok "$3${ver:+ $ver}"
+  fi
+}
+
+# --- Homebrew -------------------------------------------------------------
+
+check_brew() {
+  command -v brew &>/dev/null || { header "Homebrew"; unknown "brew not installed"; return; }
+  header "Homebrew"
+
+  # Refresh formula/cask metadata once so 'brew outdated' compares against
+  # current data. On failure, fall back to whatever cache is on disk.
+  if ! brew update >/dev/null 2>&1; then
+    hint "brew update failed — results use cached metadata"
+  fi
+  export HOMEBREW_NO_AUTO_UPDATE=1  # the update above suffices; no auto-update mid-check
+
+  # One call each; brew aborts batch queries that name packages not installed.
+  local installed out line name ver
+  installed=$(brew ls --versions "${BREW_FORMULAE[@]}" 2>/dev/null || true)
+  out=$(brew outdated --verbose --formula $(awk '{print $1}' <<<"$installed") 2>/dev/null || true)
+  for name in "${BREW_FORMULAE[@]}"; do
+    ver=$(awk -v n="$name" '$1 == n {print $2}' <<<"$installed")
+    [ -n "$ver" ] || { [ "$quiet" = 1 ] || unknown "$name (not installed via brew)"; continue; }
+    line=$(grep -E "^$name \(" <<<"$out")
+    if [ -n "$line" ]; then
+      stale "$line"
+      stale_brew_formulae+=("$name")
+    else
+      ok "$name $ver"
+    fi
+  done
+
+  local caskroom
+  caskroom=$(brew --caskroom 2>/dev/null)
+  for name in "${BREW_CASKS[@]}"; do
+    if ! check_one_cask "$name"; then
+      [ "$quiet" = 1 ] || unknown "$name (cask not installed)"
+    fi
+  done
+}
+
+# --- npm globals ----------------------------------------------------------
+
+check_npm() {
+  command -v npm &>/dev/null || { header "npm globals"; unknown "npm not installed"; return; }
+  header "npm globals"
+  local out installed name
+  installed=$(npm ls -g --depth=0 2>/dev/null || true)
+  out=$(npm outdated -g "${NPM_GLOBALS[@]}" 2>/dev/null || true)  # prints outdated rows only
+  for name in "${NPM_GLOBALS[@]}"; do
+    grep -F "$name@" <<<"$installed" &>/dev/null || { [ "$quiet" = 1 ] || unknown "$name (not installed)"; continue; }
+    report_npm_row "$name" "$out" "$name" "$installed"
+  done
+}
+
+# --- agent harnesses -----------------------------------------------------------
+
+# Each harness ships via brew cask, npm, or its own installer; detect whichever
+# is present and check it. Cask/npm results reuse the shared collectors, so
+# stale harnesses show up in the composed upgrade commands too.
+check_agent_harnesses() {
+  header "agent harnesses"
+  export HOMEBREW_NO_AUTO_UPDATE=1  # stay read-only if brew is invoked below
+  local installed out line ver agent_out
+  installed=$(npm ls -g --depth=0 2>/dev/null || true)
+
+  # claude code — cask (claude-code@latest or claude-code), else npm
+  if ! check_one_cask "claude-code@latest" "claude code" && ! check_one_cask "claude-code" "claude code"; then
+    if grep -F "@anthropic-ai/claude-code@" <<<"$installed" &>/dev/null; then
+      out=$(npm outdated -g @anthropic-ai/claude-code 2>/dev/null || true)
+      report_npm_row "@anthropic-ai/claude-code" "$out" "claude code" "$installed"
+    else
+      [ "$quiet" = 1 ] || unknown "claude code (not installed)"
+    fi
+  fi
+
+  # codex — cask, else npm
+  if ! check_one_cask "codex" "codex"; then
+    if grep -F "@openai/codex@" <<<"$installed" &>/dev/null; then
+      out=$(npm outdated -g @openai/codex 2>/dev/null || true)
+      report_npm_row "@openai/codex" "$out" "codex" "$installed"
+    else
+      [ "$quiet" = 1 ] || unknown "codex (not installed)"
+    fi
+  fi
+
+  # one registry query covers both self-updating harnesses
+  if grep -Eq 'opencode-ai@|@earendil-works/pi-coding-agent@' <<<"$installed"; then
+    agent_out=$(npm outdated -g opencode-ai @earendil-works/pi-coding-agent 2>/dev/null || true)
+  fi
+
+  # opencode — cask, else npm (opencode-ai); self-updates via 'opencode upgrade'
+  if ! check_one_cask "opencode" "opencode"; then
+    if grep -F "opencode-ai@" <<<"$installed" &>/dev/null; then
+      if line=$(grep -E "^opencode-ai[[:space:]]" <<<"$agent_out"); then
+        stale "opencode $(awk '{print "(" $2 ") < " $4}' <<<"$line")"
+        stale_opencode=1
+      else
+        ver=$(npm_installed_ver opencode-ai "$installed")
+        ok "opencode${ver:+ $ver}"
+      fi
+    elif command -v opencode &>/dev/null; then
+      [ "$quiet" = 1 ] || unknown "opencode $(opencode --version 2>/dev/null | tail -n1) (standalone — run 'opencode upgrade')"
+    else
+      [ "$quiet" = 1 ] || unknown "opencode (not installed)"
+    fi
+  fi
+
+  # pi — npm (@earendil-works/pi-coding-agent); self-updates via 'pi update'
+  if grep -F "@earendil-works/pi-coding-agent@" <<<"$installed" &>/dev/null; then
+    if line=$(grep -E "^@earendil-works/pi-coding-agent[[:space:]]" <<<"$agent_out"); then
+      stale "pi $(awk '{print "(" $2 ") < " $4}' <<<"$line")"
+      stale_pi=1
+    else
+      ver=$(npm_installed_ver "@earendil-works/pi-coding-agent" "$installed")
+      ok "pi${ver:+ $ver}"
+    fi
+  elif command -v pi &>/dev/null; then
+    [ "$quiet" = 1 ] || unknown "pi $(pi --version 2>/dev/null | tail -n1) (standalone — run 'pi update')"
+  else
+    [ "$quiet" = 1 ] || unknown "pi (not installed)"
+  fi
+}
+
+# --- antidote zsh plugins ---------------------------------------------------
+
+check_antidote() {
+  header "antidote plugins (zsh_plugins.txt)"
+  local plugins="$REPO_DIR/zsh_plugins.txt"
+  [ -f "$plugins" ] || { unknown "zsh_plugins.txt not found"; return; }
+  [ -d "$ANTIDOTE_CACHE" ] || { unknown "antidote cache not found ($ANTIDOTE_CACHE)"; return; }
+
+  local plugin url enc dir local_c remote_c
+  while IFS= read -r plugin; do
+    case "$plugin" in ''|\#*) continue ;; esac
+    case "$plugin" in
+      *://*) url=$plugin ;;
+      *)     url="https://github.com/$plugin" ;;
+    esac
+    enc=${url//\//-SLASH-}; enc=${enc//:/-COLON-}  # undo antidote's dir mangling
+    dir="$ANTIDOTE_CACHE/$enc"
+    if [ ! -d "$dir" ]; then
+      [ "$quiet" = 1 ] || unknown "$plugin (not cached yet)"
+      continue
+    fi
+    local_c=$(git -C "$dir" rev-parse HEAD 2>/dev/null)
+    remote_c=$(git ls-remote "$url" HEAD 2>/dev/null | cut -f1)
+    if [ -z "$remote_c" ]; then
+      unknown "$plugin (could not reach $url)"
+    elif [ "$local_c" != "$remote_c" ]; then
+      stale "$plugin (${local_c:0:7} -> ${remote_c:0:7})"
+      stale_antidote=$((stale_antidote + 1))
+    else
+      ok "$plugin (${local_c:0:7})"
+    fi
+  done < "$plugins"
+}
+
+# --- nvim plugins (lazy-lock.json) ------------------------------------------
+
+check_lazy() {
+  header "nvim plugins (lazy-lock.json vs upstream)"
+  [ -f "$LAZY_LOCK" ] || { unknown "lazy-lock.json not found"; return; }
+  command -v python3 &>/dev/null || { unknown "python3 not available"; return; }
+
+  # Resolve each plugin's repo from its local clone (lockfile keys are lazy.nvim
+  # names like "LuaSnip", not always owner/repo paths).
+  if ! C_OK="$c_ok" C_STALE="$c_stale" C_DIM="$c_dim" C_R="$c_r" QUIET="$quiet" \
+       PROGRESS="$progress" LAZY_CLONES="$LAZY_CLONES" python3 - "$LAZY_LOCK" <<'PY'
+import json, os, re, subprocess, sys, concurrent.futures
+
+ok_c, stale_c, dim, rst = (os.environ.get(k, '') for k in ('C_OK', 'C_STALE', 'C_DIM', 'C_R'))
+quiet = os.environ.get('QUIET') == '1'
+prog = os.environ.get('PROGRESS') == '1'
+clones = os.environ['LAZY_CLONES']
+lock = json.load(open(sys.argv[1]))
+
+def norm(url):
+    url = re.sub(r'\.git$', '', url.strip())
+    if url.startswith('git@github.com:'):
+        url = 'https://github.com/' + url.split(':', 1)[1]
+    return url
+
+def check(item):
+    name, info = item
+    d = os.path.join(clones, name)
+    if not os.path.isdir(d):
+        return name, 'UNKNOWN', 'clone missing (open nvim to install)'
+    url = subprocess.run(['git', '-C', d, 'remote', 'get-url', 'origin'],
+                         capture_output=True, text=True).stdout.strip()
+    if not url:
+        return name, 'UNKNOWN', 'no origin remote'
+    branch = info.get('branch', 'master')
+    head = None
+    for _ in range(2):  # retry once on flaky networks
+        try:
+            r = subprocess.run(['git', 'ls-remote', norm(url), 'refs/heads/' + branch],
+                               capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                parts = r.stdout.split()
+                head = parts[0] if parts else ''
+                break
+        except subprocess.TimeoutExpired:
+            pass
+    if head is None:
+        return name, 'UNKNOWN', 'network error'
+    if head == '':
+        return name, 'UNKNOWN', 'branch %s not found' % branch
+    if head != info['commit']:
+        local = subprocess.run(['git', '-C', d, 'rev-parse', 'HEAD'],
+                               capture_output=True, text=True).stdout.strip()
+        drift = ' [clone at %s: run :Lazy restore]' % local[:7] if local != info['commit'] else ''
+        return name, 'STALE', '%s -> %s%s' % (info['commit'][:7], head[:7], drift)
+    return name, 'OK', info['commit'][:7]
+
+total = len(lock)
+results = []
+with concurrent.futures.ThreadPoolExecutor(8) as ex:
+    futures = [ex.submit(check, item) for item in lock.items()]
+    for done, fut in enumerate(concurrent.futures.as_completed(futures), 1):
+        results.append(fut.result())
+        if prog:  # live bar on stderr; results print after the sweep
+            filled = int(24 * done / total)
+            sys.stderr.write('\r  %s[%s%s] %d/%d%s' % (dim, '█' * filled, '░' * (24 - filled), done, total, rst))
+            sys.stderr.flush()
+results.sort()
+if prog:
+    sys.stderr.write('\r\033[K')
+    sys.stderr.flush()
+
+stale = 0
+for name, status, detail in results:
+    if status == 'OK':
+        if not quiet:
+            print('  %s ok %s   %s (%s)' % (ok_c, rst, name, detail))
+    elif status == 'STALE':
+        stale += 1
+        print('  %sSTALE%s  %s (%s)' % (stale_c, rst, name, detail))
+    else:
+        print('  %s ?? %s   %s (%s)' % (dim, rst, name, detail))
+if stale:
+    print('  %s      %d of %d lockfile pins behind upstream%s' % (dim, stale, len(results), rst))
+sys.exit(1 if stale else 0)
+PY
+  then
+    have_stale=1
+    stale_lazy=1
+  fi
+}
+
+# --- dotbot submodule --------------------------------------------------------
+
+check_dotbot() {
+  header "dotbot submodule"
+  [ -e "$REPO_DIR/dotbot/.git" ] || { unknown "submodule not initialized"; return; }
+  local cur latest
+  cur=$(git -C "$REPO_DIR/dotbot" describe --tags 2>/dev/null) || cur="unknown"
+  latest=$(git ls-remote --tags --sort=-v:refname "$DOTBOT_REMOTE" 2>/dev/null \
+           | grep -v '\^{}' | sed 's|.*refs/tags/||' | head -n1)
+  if [ -z "$latest" ]; then
+    unknown "dotbot $cur (could not reach $DOTBOT_REMOTE)"
+  elif [ "$cur" = "$latest" ]; then
+    ok "dotbot $cur"
+  else
+    stale "dotbot $cur -> $latest"
+    stale_dotbot_tag=$latest
+  fi
+}
+
+# --- composed update commands ---------------------------------------------------
+
+suggest_updates() {
+  [ "$have_stale" = 0 ] && return
+  plain_header "To update"
+  if ((${#stale_brew_formulae[@]})); then
+    printf '  %s$ brew upgrade %s%s\n' "$c_ok" "${stale_brew_formulae[*]}" "$c_r"
+  fi
+  if ((${#stale_brew_casks[@]})); then
+    printf '  %s$ brew upgrade --cask %s%s\n' "$c_ok" "${stale_brew_casks[*]}" "$c_r"
+  fi
+  if ((${#stale_npm_pkgs[@]})); then
+    printf '  %s$ npm install -g %s%s\n' "$c_ok" "${stale_npm_pkgs[*]}" "$c_r"
+  fi
+  if [ "$stale_opencode" = 1 ]; then
+    printf '  %s$ opencode upgrade%s\n' "$c_ok" "$c_r"
+  fi
+  if [ "$stale_pi" = 1 ]; then
+    printf '  %s$ pi update && pi update --extensions%s\n' "$c_ok" "$c_r"
+  fi
+  if [ "$stale_antidote" -gt 0 ]; then
+    printf '  %s$ antidote update%s   %s(updates all %d stale plugins)%s\n' "$c_ok" "$c_r" "$c_dim" "$stale_antidote" "$c_r"
+  fi
+  if [ "$stale_lazy" = 1 ]; then
+    printf '  %s$ nvim +Lazy! update%s   %s(then commit config/nvim/lazy-lock.json)%s\n' "$c_ok" "$c_r" "$c_dim" "$c_r"
+  fi
+  if [ -n "$stale_dotbot_tag" ]; then
+    printf '  %s$ git -C %s/dotbot fetch && git -C %s/dotbot checkout %s%s\n' "$c_ok" "$REPO_DIR" "$REPO_DIR" "$stale_dotbot_tag" "$c_r"
+    printf '  %s  then commit the submodule bump%s\n' "$c_dim" "$c_r"
+  fi
+}
+
+# --- run ----------------------------------------------------------------------
+
+detect_proxy
+
+check_brew
+check_npm
+check_agent_harnesses
+check_antidote
+if [ "$check_nvim" = 1 ]; then
+  check_lazy
+elif [ "$quiet" = 0 ]; then
+  plain_header "nvim plugins (lazy-lock.json vs upstream)"
+  hint "skipped (--no-nvim) — use :Lazy inside nvim instead"
+fi
+check_dotbot
+
+suggest_updates
+
+if [ "$have_stale" = 0 ]; then
+  printf '\n%sAll managed tools are up to date.%s\n' "$c_ok" "$c_r"
+else
+  printf '\n%sOutdated items found — commands above are ready to copy-paste.%s\n' "$c_stale" "$c_r"
+  exit 1
+fi
