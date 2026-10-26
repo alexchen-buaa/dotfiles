@@ -1,21 +1,20 @@
 /**
  * Syntax-highlight bash tool command lines in the TUI.
  *
- * Re-registers the built-in `bash` tool, delegating execution to the original
- * implementation but replacing renderCall so the command text is highlighted
- * with the active theme's syntax colors (e.g. gruvbox).
+ * Registers a tool renderer resolver (pi.registerToolRenderer, pi 1.0.1+)
+ * for the built-in `bash` tool. The tool itself is never re-registered, so
+ * its description, schema, and prompt metadata stay exactly the built-in
+ * ones; only renderCall is overridden, highlighting args.command with the
+ * active theme's syntax colors (e.g. gruvbox). The resolver's next()
+ * supplies the built-in renderResult (live output preview, elapsed timer,
+ * truncation notices) and renderShell. Tools other than bash pass through
+ * the resolver chain untouched.
  *
  * The "$" prompt prefix keeps the built-in bold toolTitle styling and is never
- * passed to the highlighter. renderResult is omitted so the built-in result
- * renderer (live output preview, elapsed timer, truncation notices) is
- * inherited automatically.
+ * passed to the highlighter.
  */
 
-import {
-  createBashTool,
-  highlightCode,
-  type ExtensionAPI,
-} from "@earendil-works/pi-coding-agent";
+import { highlightCode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 
 // The bundled bash grammar colors these words (derived empirically from
@@ -144,48 +143,48 @@ function unmaskPathSegments(styled: string, words: MaskEntry[], theme: { fg: (co
 }
 
 export default function (pi: ExtensionAPI) {
-  const original = createBashTool(process.cwd());
+  pi.registerToolRenderer((toolName, next) => {
+    if (toolName !== "bash") return next();
 
-  pi.registerTool({
-    name: "bash",
-    label: "bash",
-    description: original.description,
-    parameters: original.parameters,
-    // Prompt metadata is not inherited from the built-in; carry it over.
-    promptSnippet: original.promptSnippet,
-    promptGuidelines: original.promptGuidelines,
+    // Inherit the built-in renderResult (live output preview, elapsed
+    // timer, truncation notices) and renderShell; override only renderCall.
+    const base = next();
+    return {
+      ...base,
 
-    async execute(toolCallId, params, signal, onUpdate, ctx) {
-      return original.execute(toolCallId, params, signal, onUpdate, ctx);
-    },
+      renderCall(args, theme, context) {
+        // The built-in renderCall starts the row's elapsed timer and returns
+        // the reusable Text component; fall back if no base renderer exists.
+        const text =
+          (base?.renderCall?.(args, theme, context) as Text | undefined) ??
+          context.lastComponent ??
+          new Text("", 0, 0);
+        const prefix = theme.fg("toolTitle", theme.bold("$ "));
+        const command = args?.command;
 
-    renderCall(args, theme, context) {
-      const text = context.lastComponent ?? new Text("", 0, 0);
-      const prefix = theme.fg("toolTitle", theme.bold("$ "));
-      const command = args?.command;
+        let line: string;
+        if (typeof command !== "string") {
+          line = prefix + theme.fg("error", "[invalid command arg]");
+        } else if (command === "") {
+          // Arguments still streaming in.
+          line = prefix + theme.fg("toolOutput", "...");
+        } else {
+          // Highlight as a single block so multi-line constructs (heredocs,
+          // line continuations) tokenize correctly. Bold composes with the
+          // token colors because theme.fg() resets only the foreground
+          // (\x1b[39m), never the full SGR state.
+          const { masked, words } = maskNonCommandKeywords(command);
+          const highlighted = theme.bold(highlightCode(masked, "bash").join("\n"));
+          line = prefix + unmaskPathSegments(highlighted, words, theme);
+        }
 
-      let line: string;
-      if (typeof command !== "string") {
-        line = prefix + theme.fg("error", "[invalid command arg]");
-      } else if (command === "") {
-        // Arguments still streaming in.
-        line = prefix + theme.fg("toolOutput", "...");
-      } else {
-        // Highlight as a single block so multi-line constructs (heredocs,
-        // line continuations) tokenize correctly. Bold composes with the
-        // token colors because theme.fg() resets only the foreground
-        // (\x1b[39m), never the full SGR state.
-        const { masked, words } = maskNonCommandKeywords(command);
-        const highlighted = theme.bold(highlightCode(masked, "bash").join("\n"));
-        line = prefix + unmaskPathSegments(highlighted, words, theme);
-      }
+        if (args?.timeout) {
+          line += theme.fg("muted", ` (timeout ${args.timeout}s)`);
+        }
 
-      if (args?.timeout) {
-        line += theme.fg("muted", ` (timeout ${args.timeout}s)`);
-      }
-
-      text.setText(line);
-      return text;
-    },
+        text.setText(line);
+        return text;
+      },
+    };
   });
 }
