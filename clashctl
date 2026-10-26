@@ -27,8 +27,16 @@
 #   term [on|off]           proxy env vars for THIS shell — use the `proxy`
 #                          wrapper from config/zsh/tools.zsh, or quote it:
 #                          eval "$(clashctl term on)"
+#   refresh [--url URL|--file PATH] [--dry-run] [--no-reload]
+#                          pull the subscription, validate it, back up + replace
+#                          the active config, hot-reload it: mihomo -> config.yaml,
+#                          clashx -> ~/.config/clash/<selected>.yaml. URL from
+#                          --url, CLASHCTL_SUB_URL, the backend's own subscription
+#                          (clashx), or ~/.config/clashctl/subscription. Use the
+#                          cv1 "最新内核 1.0.0+" link (cfw/cfwo are legacy).
 # 
-# Env overrides: CLASHCTL_BACKEND, CLASHCTL_API, CLASHCTL_SECRET.
+# Env overrides: CLASHCTL_BACKEND, CLASHCTL_API, CLASHCTL_SECRET,
+#                CLASHCTL_SUB_URL, CLASHCTL_SUB_UA, CLASHCTL_CONF.
 
 set -uo pipefail
 
@@ -426,6 +434,178 @@ cmd_stop() {
 
 cmd_restart() { cmd_stop || true; sleep 1; cmd_start; }
 
+# --- subscription refresh ---------------------------------------------------
+
+clashx_conf() {  # clashx's active config: ~/.config/clash/<selectConfigName>.yaml
+  local name
+  name=$(defaults read com.west2online.ClashX selectConfigName 2>/dev/null)
+  [ -n "$name" ] || return 1
+  printf '%s/.config/clash/%s.yaml' "$HOME" "$name"
+}
+
+clashx_sub_url() {  # clashx's selected remote url (kRemoteConfigs is JSON stored in the plist)
+  python3 - "$HOME/Library/Preferences/com.west2online.ClashX.plist" <<'PY' 2>/dev/null
+import json, plistlib, sys
+try:
+    with open(sys.argv[1], 'rb') as f:
+        prefs = plistlib.load(f)
+    configs = json.loads(prefs.get('kRemoteConfigs') or '[]')
+except Exception:
+    sys.exit(1)
+entry = next((c for c in configs if c.get('name') == prefs.get('selectConfigName')), None)
+entry = entry or (configs[0] if configs else None)
+if not entry or not entry.get('url'):
+    sys.exit(1)
+print(entry['url'])
+PY
+}
+
+sub_url() {  # CLASHCTL_SUB_URL > backend's own sub (clashx) > $STATE_DIR/subscription
+  if [ -n "${CLASHCTL_SUB_URL:-}" ]; then
+    printf '%s' "$CLASHCTL_SUB_URL"
+    return 0
+  fi
+  if [ "$BACKEND" = clashx ]; then
+    local u
+    if u=$(clashx_sub_url) && [ -n "$u" ]; then
+      printf '%s' "$u"
+      return 0
+    fi
+  fi
+  if [ -s "$STATE_DIR/subscription" ]; then
+    head -n1 "$STATE_DIR/subscription" | tr -d '[:space:]'
+  fi
+}
+
+count_proxies() { grep -cE '^[[:space:]]*-[[:space:]]*\{type:' "$1" 2>/dev/null || true; }
+count_groups()  { grep -cE '^[[:space:]]*-[[:space:]]*\{name:.*type:' "$1" 2>/dev/null || true; }
+
+reload_config() {  # reload_config <config file> — PUT /configs?force=true, 204 = ok
+  # Reload via `payload` rather than `path`: path reloads are restricted to the
+  # core's own config dir (brew mihomo runs -d /usr/local/etc/mihomo; clashx
+  # embeds its core), while clash/mihomo both accept the config bytes directly.
+  # Sets RELOAD_CODE so callers can tell a rejected config (400) from an
+  # unreachable core (000).
+  local file=$1 json resp code
+  json=$(python3 -c 'import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    print(json.dumps({"payload": f.read()}))' "$file") || {
+    printf '%sreload failed:%s cannot serialize %s\n' "$c_stale" "$c_r" "$file" >&2
+    return 1
+  }
+  resp=$(printf '%s' "$json" | curl -s -m 60 -w $'\n%{http_code}' -X PUT \
+    -H "Authorization: Bearer $API_SECRET" -H 'Content-Type: application/json' \
+    --data-binary @- "$API_URL/configs?force=true" 2>/dev/null)
+  code=${resp##*$'\n'}
+  case "$code" in ''|*[!0-9]*) code=000 ;; esac
+  RELOAD_CODE=$code
+  [ "$code" = 204 ] && return 0
+  printf '%sreload failed:%s http %s %s\n' "$c_stale" "$c_r" "$code" "${resp%$'\n'*}" >&2
+  return 1
+}
+
+cmd_refresh() {
+  local usage='usage: clashctl refresh [--url URL|--file PATH] [--dry-run] [--no-reload]'
+  local url='' file='' dry=0 do_reload=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --url)       [ -n "${2:-}" ] || die "--url needs a value"; url=$2; shift 2 ;;
+      --file)      [ -n "${2:-}" ] || die "--file needs a value"; file=$2; shift 2 ;;
+      --dry-run|-n) dry=1; shift ;;
+      --no-reload)  do_reload=0; shift ;;
+      -h|--help)   printf '%s\n' "$usage"; return 0 ;;
+      *)           die "$usage" ;;
+    esac
+  done
+  [ -z "$url" ] || [ -z "$file" ] || die "--url and --file are mutually exclusive"
+
+  resolve_api
+  local conf
+  case "$BACKEND" in
+    mihomo) conf=${CLASHCTL_CONF:-$MIHOMO_CONF} ;;
+    clashx) conf=$(clashx_conf) || die "no selected ClashX config (com.west2online.ClashX selectConfigName)" ;;
+  esac
+  [ -f "$conf" ] || die "no config at $conf"
+  local tmp
+  tmp=$(mktemp "${TMPDIR:-/tmp}/clashctl-sub.XXXXXX") || die "mktemp failed"
+  trap "rm -f '$tmp'" EXIT
+
+  if [ -n "$file" ]; then
+    [ -f "$file" ] || die "no such file: $file"
+    cp "$file" "$tmp" || die "cannot read $file"
+    printf '%simporting:%s %s\n' "$c_dim" "$c_r" "$file"
+  else
+    [ -n "$url" ] || url=$(sub_url)
+    [ -n "$url" ] || die "no subscription url yet.
+  Provide one with --url, set CLASHCTL_SUB_URL, or save it (never commit it):
+    mkdir -p '$STATE_DIR' && printf '%s\\n' '<cv1-url>' > '$STATE_DIR/subscription' && chmod 600 '$STATE_DIR/subscription'"
+    printf '%sdownloading subscription (use the cv1 / 1.0.0+ link)...%s\n' "$c_dim" "$c_r"
+    curl -fsSL --max-time 60 --retry 2 --retry-delay 1 \
+      -A "${CLASHCTL_SUB_UA:-mihomo/1.19.30}" -o "$tmp" "$url" \
+      || die "download failed (url, token or network)"
+  fi
+
+  [ -s "$tmp" ] || die "subscription response is empty"
+  grep -qi '<html' "$tmp" && die "server returned an HTML page, not a config (wrong link or UA?) — use the cv1 / 1.0.0+ link"
+  grep -qE '^proxies:' "$tmp" || die "no 'proxies:' section — use the cv1 / 1.0.0+ link, not cfw/cfwo"
+  if command -v mihomo >/dev/null 2>&1; then
+    # Capture mihomo's own diagnostics (it logs to stdout). Show them rather
+    # than pointing at $tmp: the EXIT trap below deletes it, so a follow-up
+    # "mihomo -t -f $tmp" would always fail.
+    local vout
+    if ! vout=$(mihomo -t -f "$tmp" -d "$(dirname "$conf")" 2>&1); then
+      printf '%s\n' "$vout" | grep -E 'level=error' >&2 \
+        || printf '%s\n' "$vout" | tail -5 >&2
+      die "mihomo rejected the config"
+    fi
+    printf '%svalidated:%s mihomo -t passed\n' "$c_dim" "$c_r"
+  fi
+
+  printf '%sproxies:%s %s → %s   %sgroups:%s %s → %s\n' \
+    "$c_dim" "$c_r" "$(count_proxies "$conf")" "$(count_proxies "$tmp")" \
+    "$c_dim" "$c_r" "$(count_groups "$conf")" "$(count_groups "$tmp")"
+
+  if [ "$dry" = 1 ]; then
+    printf '%sdry-run:%s config not written\n' "$c_stale" "$c_r"
+    return 0
+  fi
+
+  local bak="$conf.bak" target="$conf" mode=''
+  cp -p "$conf" "$bak" || die "cannot back up $conf"
+  mode=$(stat -L -f '%Lp' "$conf" 2>/dev/null) || mode=''
+  if [ -L "$conf" ]; then
+    target=$(cd "$(dirname "$conf")" && readlink "$(basename "$conf")")
+    case "$target" in /*) ;; *) target="$(dirname "$conf")/$target" ;; esac
+    cp "$tmp" "$target" || die "cannot write $target"
+  else
+    mv "$tmp" "$conf" || die "cannot replace $conf"
+    trap - EXIT
+  fi
+  [ -n "$mode" ] && chmod "$mode" "$target" 2>/dev/null
+  printf '%supdated:%s %s %s(backup: %s)%s\n' "$c_ok" "$c_r" "$target" "$c_dim" "$bak" "$c_r"
+
+  [ "$do_reload" = 1 ] || { hint "reload skipped — apply with: clashctl restart"; return 0; }
+  if ! engine_running; then
+    hint "engine not running — new config loads on next: clashctl start"
+    [ "$BACKEND" = clashx ] && hint "if clash 1.18 rejects newer node types, restore: cp '$bak' '$target'"
+    return 0
+  fi
+  if reload_config "$target"; then
+    printf '%sreloaded:%s %s\n' "$c_ok" "$c_r" "$BACKEND"
+    hint "selection may have reset — check: clashctl status · re-pick: clashctl pick"
+    hint "populate latencies: clashctl bench"
+  elif [ "$BACKEND" = clashx ] && [ "${RELOAD_CODE:-}" = 400 ]; then
+    # the old core rejected the new config (e.g. a node type clash 1.18 can't
+    # parse): put the previous file back so the next start still works
+    cp -p "$bak" "$target" || hint "rollback failed — previous config: $bak"
+    printf '%srolled back:%s core rejected the new config; previous file restored\n' "$c_stale" "$c_r"
+    return 1
+  else
+    hint "config replaced but reload failed — run: clashctl restart"
+    return 1
+  fi
+}
+
 # --- system proxy ------------------------------------------------------------------
 
 sysproxy_state() {  # prints "on -> host:port" or "off"
@@ -574,6 +754,7 @@ main() {
     start|stop|restart) shift; "cmd_$cmd" "$@" ;;
     sysproxy)  shift; cmd_sysproxy "$@" ;;
     term)      shift; cmd_term "$@" ;;
+    refresh)   shift; cmd_refresh "$@" ;;
     mode)      resolve_api; shift; py mode "$@" ;;
     groups|nodes|ping|bench)
       resolve_api
