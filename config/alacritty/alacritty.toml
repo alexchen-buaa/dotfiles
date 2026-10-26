@@ -62,6 +62,7 @@ semantic_escape_chars = ''',│`|:"' ()[]{}<>\t'''
 
 [window]
 decorations = "full"
+option_as_alt = "Both"
 startup_mode = "Windowed"
 
 [window.dimensions]
