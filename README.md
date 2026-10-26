@@ -72,7 +72,7 @@ cd ~/.dotfiles
 - yazi (file manager)
 - fzf (fuzzy finder)
 - clashctl (proxy CLI for clash/mihomo: `cl` alias, `proxy` env wrapper)
-- check-updates (pending brew/nvim/pi updates, read-only)
+- check-updates (pending brew/npm/agent/pi-extension/nvim updates, read-only)
 
 **Coding agent** (pi)
 - Keybindings, Gruvbox-dark theme, bash syntax-highlight extension

@@ -34,17 +34,19 @@ for arg in "$@"; do
     *) printf 'usage: %s [-q|--quiet] [--no-nvim]\n' "$0" >&2; exit 2 ;;
   esac
 done
-TOTAL_SECTIONS=$((5 + check_nvim))  # brew, npm, harnesses, antidote, [nvim], dotbot
+TOTAL_SECTIONS=$((6 + check_nvim))  # brew, npm, harnesses, pi extensions, antidote, [nvim], dotbot
 progress=0
 [ -t 2 ] && [ "$quiet" = 0 ] && progress=1  # live bar during the nvim sweep
 
 # Tools these dotfiles manage configs for.
 # Keep in sync with README.md ("What's Managed") and config/zsh/*.
-BREW_FORMULAE=(antidote eza fzf gh mihomo neovim ripgrep starship tmux yazi zoxide)
+BREW_FORMULAE=(antidote eza fzf mihomo neovim ripgrep starship tmux yazi zoxide)
 BREW_CASKS=(alacritty ghostty)
 NPM_GLOBALS=(tldr)
 # Agent harnesses (claude code, codex, opencode, pi) are auto-detected by
 # install method in check_agent_harnesses below.
+PI_AGENT_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+PI_NPM_DIR="$PI_AGENT_DIR/npm"
 LAZY_LOCK="$REPO_DIR/config/nvim/lazy-lock.json"
 LAZY_CLONES="${XDG_DATA_HOME:-$HOME/.local/share}/nvim/lazy"
 ANTIDOTE_CACHE="${XDG_CACHE_HOME:-$HOME/Library/Caches}/antidote"
@@ -68,6 +70,7 @@ stale_lazy=0
 stale_dotbot_tag=""
 stale_opencode=0
 stale_pi=0
+stale_pi_ext=0
 
 sec_no=0
 header()       { sec_no=$((sec_no + 1)); printf '\n%s== [%d/%d] %s ==%s\n' "$c_hdr" "$sec_no" "$TOTAL_SECTIONS" "$1" "$c_r"; }
@@ -201,7 +204,7 @@ check_npm() {
 check_agent_harnesses() {
   header "agent harnesses"
   export HOMEBREW_NO_AUTO_UPDATE=1  # stay read-only if brew is invoked below
-  local installed out line ver agent_out
+  local installed out line ver agent_out oc_pkg p
   installed=$(npm ls -g --depth=0 2>/dev/null || true)
 
   # claude code — cask (claude-code@latest or claude-code), else npm
@@ -225,22 +228,27 @@ check_agent_harnesses() {
   fi
 
   # one registry query covers both self-updating harnesses
-  if grep -Eq 'opencode-ai@|@earendil-works/pi-coding-agent@' <<<"$installed"; then
-    agent_out=$(npm outdated -g opencode-ai @earendil-works/pi-coding-agent 2>/dev/null || true)
+  if grep -Eq 'opencode-ai@|@opencode/cli@|@earendil-works/pi-coding-agent@' <<<"$installed"; then
+    agent_out=$(npm outdated -g opencode-ai @opencode/cli @earendil-works/pi-coding-agent 2>/dev/null || true)
   fi
 
-  # opencode — cask, else npm (opencode-ai); self-updates via 'opencode upgrade'
+  # opencode — cask, else npm (@opencode/cli for v2, opencode-ai for v1; v2
+  # wins if both are present); self-updates via 'opencode upgrade'
   if ! check_one_cask "opencode" "opencode"; then
-    if grep -F "opencode-ai@" <<<"$installed" &>/dev/null; then
-      if line=$(grep -E "^opencode-ai[[:space:]]" <<<"$agent_out"); then
+    oc_pkg=""
+    for p in @opencode/cli opencode-ai; do
+      if grep -F "$p@" <<<"$installed" &>/dev/null; then oc_pkg=$p; break; fi
+    done
+    if [ -n "$oc_pkg" ]; then
+      if line=$(grep -E "^$oc_pkg[[:space:]]" <<<"$agent_out"); then
         stale "opencode $(awk '{print "(" $2 ") < " $4}' <<<"$line")"
         stale_opencode=1
       else
-        ver=$(npm_installed_ver opencode-ai "$installed")
+        ver=$(npm_installed_ver "$oc_pkg" "$installed")
         ok "opencode${ver:+ $ver}"
       fi
     elif command -v opencode &>/dev/null; then
-      [ "$quiet" = 1 ] || unknown "opencode $(opencode --version 2>/dev/null | tail -n1) (standalone — run 'opencode upgrade')"
+      [ "$quiet" = 1 ] || unknown "opencode $(opencode --version 2>/dev/null | tail -n1 | sed 's/^opencode //') (standalone — run 'opencode upgrade')"
     else
       [ "$quiet" = 1 ] || unknown "opencode (not installed)"
     fi
@@ -255,11 +263,63 @@ check_agent_harnesses() {
       ver=$(npm_installed_ver "@earendil-works/pi-coding-agent" "$installed")
       ok "pi${ver:+ $ver}"
     fi
+  elif [ -r "$PI_AGENT_DIR/install/current-version" ]; then
+    # managed install (releases-v1 layout): 'pi update' rewrites current-version,
+    # so compare that against the registry rather than npm's global tree.
+    cur=$(tr -d '[:space:]' < "$PI_AGENT_DIR/install/current-version")
+    latest=$(npm view @earendil-works/pi-coding-agent version 2>/dev/null | tail -n1)
+    if [ -z "$latest" ]; then
+      unknown "pi $cur (managed install; registry unreachable)"
+    elif [ "$cur" = "$latest" ]; then
+      ok "pi $cur"
+    else
+      stale "pi ($cur) < $latest"
+      stale_pi=1
+    fi
   elif command -v pi &>/dev/null; then
     [ "$quiet" = 1 ] || unknown "pi $(pi --version 2>/dev/null | tail -n1) (standalone — run 'pi update')"
   else
     [ "$quiet" = 1 ] || unknown "pi (not installed)"
   fi
+}
+
+# --- pi extensions (npm packages under ~/.pi/agent/npm) ---------------------
+
+# Only versionless npm sources (what 'pi install npm:foo' records) are checked:
+# 'pi update --extensions' moves those to the registry's latest tag. Sources
+# with a version spec, and git/local sources, are listed but not checked.
+check_pi_extensions() {
+  header "pi extensions"
+  local settings="$PI_AGENT_DIR/settings.json" srcs src name ver latest
+  [ -f "$settings" ] || { [ "$quiet" = 1 ] || unknown "no pi settings ($settings)"; return; }
+  command -v node &>/dev/null && command -v npm &>/dev/null \
+    || { unknown "node/npm not available"; return; }
+  srcs=$(SETTINGS="$settings" node -e '
+for (const e of require(process.env.SETTINGS).packages || [])
+  console.log(typeof e === "string" ? e : e.source);' 2>/dev/null) \
+    || { unknown "could not read $settings"; return; }
+  [ -n "$srcs" ] || { [ "$quiet" = 1 ] || unknown "no extensions configured"; return; }
+
+  while read -r src; do
+    [ -n "$src" ] || continue
+    name=${src#npm:}
+    if [ "$name" = "$src" ] || [[ ${name:1} == *@* ]]; then
+      [ "$quiet" = 1 ] || hint "$src (versioned or non-npm source — not checked)"
+      continue
+    fi
+    ver=$(PKG_JSON="$PI_NPM_DIR/node_modules/$name/package.json" node -e '
+try { console.log(require(process.env.PKG_JSON).version) } catch {}' 2>/dev/null)
+    [ -n "$ver" ] || { unknown "$name (not installed — run 'pi update --extensions')"; continue; }
+    latest=$(npm view "$name" version 2>/dev/null | tail -n1)
+    if [ -z "$latest" ]; then
+      unknown "$name $ver (registry unreachable)"
+    elif [ "$ver" = "$latest" ]; then
+      ok "$name $ver"
+    else
+      stale "$name ($ver) < $latest"
+      stale_pi_ext=1
+    fi
+  done <<<"$srcs"
 }
 
 # --- antidote zsh plugins ---------------------------------------------------
@@ -424,8 +484,12 @@ suggest_updates() {
   if [ "$stale_opencode" = 1 ]; then
     printf '  %s$ opencode upgrade%s\n' "$c_ok" "$c_r"
   fi
-  if [ "$stale_pi" = 1 ]; then
-    printf '  %s$ pi update && pi update --extensions%s\n' "$c_ok" "$c_r"
+  if [ "$stale_pi" = 1 ] && [ "$stale_pi_ext" = 1 ]; then
+    printf '  %s$ pi update --all%s   %s(pi + extensions)%s\n' "$c_ok" "$c_r" "$c_dim" "$c_r"
+  elif [ "$stale_pi" = 1 ]; then
+    printf '  %s$ pi update%s\n' "$c_ok" "$c_r"
+  elif [ "$stale_pi_ext" = 1 ]; then
+    printf '  %s$ pi update --extensions%s\n' "$c_ok" "$c_r"
   fi
   if [ "$stale_antidote" -gt 0 ]; then
     printf '  %s$ antidote update%s   %s(updates all %d stale plugins)%s\n' "$c_ok" "$c_r" "$c_dim" "$stale_antidote" "$c_r"
@@ -446,6 +510,7 @@ detect_proxy
 check_brew
 check_npm
 check_agent_harnesses
+check_pi_extensions
 check_antidote
 if [ "$check_nvim" = 1 ]; then
   check_lazy
