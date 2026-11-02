@@ -363,9 +363,17 @@ def cmd_port(argv=None):
             return
     print('')
 
+def cmd_ports(argv=None):
+    # mixed, http, socks — the SOCKS slot needs its own port. Pointing it at the
+    # HTTP port makes Chromium prefer SOCKS for every scheme (WebSockets too) and
+    # fail the handshake, which looks like "the network is slow", not "misconfig".
+    cfg = req('GET', '/configs')[1]
+    print('%d %d %d' % (cfg.get('mixed-port') or 0, cfg.get('port') or 0,
+                        cfg.get('socks-port') or 0))
+
 cmds = {'status': cmd_status, 'groups': cmd_groups, 'nodes': cmd_nodes,
         'ping': cmd_ping, 'bench': cmd_bench, 'mode': cmd_mode,
-        'pick': cmd_pick, 'list': cmd_list, 'port': cmd_port}
+        'pick': cmd_pick, 'list': cmd_list, 'port': cmd_port, 'ports': cmd_ports}
 sys.argv or sys.exit(2)
 cmds[sys.argv[1]](sys.argv[1:]) if sys.argv[1] in cmds else sys.exit(2)
 PY
@@ -632,7 +640,7 @@ ns() {  # networksetup without sudo; escalate only if the plain call fails
 }
 
 cmd_sysproxy() {
-  local action=${1:-status} port svc
+  local action=${1:-status} mixed hport sport svc
   case "$action" in
     status)
       printf '%ssysproxy:%s %s\n' "$c_dim" "$c_r" "$(sysproxy_state)"
@@ -640,14 +648,30 @@ cmd_sysproxy() {
       ;;
     on)
       resolve_api || true
-      port=$(py port 2>/dev/null)
-      case "$port" in ''|0|*[!0-9]*) port=7890 ;; esac  # sane numeric port or default
+      read -r mixed hport sport <<<"$(py ports 2>/dev/null)"
+      case "$mixed" in ''|*[!0-9]*) mixed=0 ;; esac
+      case "$hport" in ''|*[!0-9]*) hport=0 ;; esac
+      case "$sport" in ''|*[!0-9]*) sport=0 ;; esac
+      [ "$mixed" != 0 ] && { hport=$mixed; sport=$mixed; }  # mixed speaks both
+      [ "$hport" != 0 ] || hport=7890
       while read -r svc; do
-        ns -setwebproxy "$svc" 127.0.0.1 "$port"
-        ns -setsecurewebproxy "$svc" 127.0.0.1 "$port"
-        ns -setsocksfirewallproxy "$svc" 127.0.0.1 "$port"
+        ns -setwebproxy "$svc" 127.0.0.1 "$hport"
+        ns -setsecurewebproxy "$svc" 127.0.0.1 "$hport"
+        # never point SOCKS at the HTTP port: a dead SOCKS port breaks every
+        # scheme silently, WebSockets first
+        if [ "$sport" != 0 ]; then
+          ns -setsocksfirewallproxy "$svc" 127.0.0.1 "$sport"
+        else
+          ns -setsocksfirewallproxystate "$svc" off
+        fi
       done < <(network_services)
-      printf '%ssysproxy:%s on -> 127.0.0.1:%s\n' "$c_ok" "$c_r" "$port"
+      if [ "$sport" != 0 ]; then
+        printf '%ssysproxy:%s on -> http 127.0.0.1:%s · socks 127.0.0.1:%s\n' \
+          "$c_ok" "$c_r" "$hport" "$sport"
+      else
+        printf '%ssysproxy:%s on -> http 127.0.0.1:%s %s(socks off — no socks-port)%s\n' \
+          "$c_ok" "$c_r" "$hport" "$c_dim" "$c_r"
+      fi
       ;;
     off)
       while read -r svc; do
