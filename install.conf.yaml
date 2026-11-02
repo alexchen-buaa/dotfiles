@@ -43,6 +43,8 @@
                 path: config/nvim
         ~/.config/pip:
                 path: config/pip
+        ~/.config/rex:
+                path: config/rex
         ~/.config/starship.toml:
                 path: config/starship.toml
         ~/.pi/agent/keybindings.json:
