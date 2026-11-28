@@ -51,8 +51,12 @@
                 path: config/pi/keybindings.json
         ~/.pi/agent/themes:
                 path: config/pi/themes
+        ~/.pi/agent/bash-edit-diff.json:
+                path: config/pi/bash-edit-diff.json
         ~/.pi/agent/extensions/bash-highlight.ts:
                 path: config/pi/extensions/bash-highlight.ts
+        ~/.pi/agent/extensions/bash-edit-diff.ts:
+                path: config/pi/extensions/bash-edit-diff.ts
         ~/.local/bin/check-updates:
                 path: check-updates
                 create: true
