@@ -163,6 +163,9 @@ return {
   -- Snippet engine
   {
     "L3MON4D3/LuaSnip",
+    -- jsregexp is not built here (snippets use Lua-pattern triggers), so skipping
+    -- the deps/* submodules saves three sequential git clones on every update.
+    submodules = false,
     dependencies = {
       "rafamadriz/friendly-snippets",
     },
