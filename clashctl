@@ -326,7 +326,12 @@ def cmd_bench(argv):
 
 def cmd_mode(argv):
     if len(argv) > 1:
-        req('PUT', '/configs', {'mode': argv[1]})
+        # PATCH updates fields; PUT /configs is the reload endpoint and would
+        # silently ignore the body (204) without switching modes.
+        code, _ = req('PATCH', '/configs', {'mode': argv[1]})
+        if code not in (200, 204):
+            sys.stderr.write('%sset mode failed (http %s)%s\n' % (warn, code, rst))
+            sys.exit(1)
     code, cfg = req('GET', '/configs')
     print(cfg.get('mode', '?'))
 
