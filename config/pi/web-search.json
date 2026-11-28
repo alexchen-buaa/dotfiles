@@ -1,0 +1,30 @@
+{
+  "deepseekApiKey": "$DEEPSEEK_API_KEY",
+  "zaiApiKey": "$ZAI_CODING_CN_API_KEY",
+  "zaiEndpoint": "china",
+  "fetch": {
+    "timeout": 10
+  },
+  "searchRouting": {
+    "providers": [
+      "deepseek",
+      "zai",
+      "exa"
+    ],
+    "fallbackOn": [
+      "transient",
+      "quota",
+      "network",
+      "invalid-response",
+      "empty",
+      "unsupported"
+    ]
+  },
+  "fetchRouting": {
+    "providers": [
+      "http",
+      "deepseek"
+    ],
+    "allowRemoteHostedProviders": true
+  }
+}

@@ -51,6 +51,8 @@
                 path: config/pi/keybindings.json
         ~/.pi/agent/themes:
                 path: config/pi/themes
+        ~/.pi/agent/web-search.json:
+                path: config/pi/web-search.json
         ~/.pi/agent/bash-edit-diff.json:
                 path: config/pi/bash-edit-diff.json
         ~/.pi/agent/bash-highlight.json:
