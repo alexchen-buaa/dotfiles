@@ -12,10 +12,85 @@
  *
  * The "$" prompt prefix keeps the built-in bold toolTitle styling and is never
  * passed to the highlighter.
+ *
+ * Long commands are folded to `commandLines` screen rows (default 2, 0
+ * disables folding) while the row is collapsed; expanding it (ctrl+o) always
+ * shows the whole command. Folding measures wrapped rows, not newlines, so the
+ * cap tracks the space actually used at the current terminal width. Config
+ * lives in `~/.pi/agent/bash-highlight.json`.
  */
 
-import { highlightCode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import {
+  getAgentDir,
+  highlightCode,
+  type ExtensionAPI,
+  type KeybindingHints,
+  type Theme,
+} from "@earendil-works/pi-coding-agent";
+import { type Component, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+
+const CONFIG_PATH = join(getAgentDir(), "bash-highlight.json");
+const DEFAULT_COMMAND_LINES = 2;
+let configCache: { mtimeMs: number; commandLines: number } | undefined;
+
+/** `commandLines` from the config file (re-read on mtime change), defaulting when absent or invalid. */
+function commandLines(): number {
+  try {
+    const { mtimeMs } = statSync(CONFIG_PATH);
+    if (configCache?.mtimeMs !== mtimeMs) {
+      const n: unknown = JSON.parse(readFileSync(CONFIG_PATH, "utf-8")).commandLines;
+      configCache = { mtimeMs, commandLines: typeof n === "number" && n >= 0 ? Math.floor(n) : DEFAULT_COMMAND_LINES };
+    }
+    return configCache.commandLines;
+  } catch {
+    return DEFAULT_COMMAND_LINES;
+  }
+}
+
+/**
+ * Command line folded to `cap` *screen rows* at the current width.
+ *
+ * Wrapping is done here instead of in a prebuilt Text so the cap tracks the
+ * terminal width: two logical lines can occupy eight rows, and folding by
+ * newlines would defeat the space saving the fold exists for.
+ *
+ * The built-in renderCall still runs so the row's elapsed timer keeps
+ * working. It reuses `context.lastComponent` and calls setText() on it, which
+ * this component accepts and ignores; `view` carries the highlighted text.
+ */
+class FoldedCommand implements Component {
+  view?: {
+    colored: string;
+    /** Rides on the last visible row (the marker when folded), so it stays visible. */
+    suffix: string;
+    /** Max rows before folding; 0 disables folding. */
+    cap: number;
+    theme: Theme;
+    keyHint: KeybindingHints["keyHint"];
+  };
+
+  setText(_text: string): void {}
+  invalidate(): void {}
+
+  render(width: number): readonly string[] {
+    const rows = wrapTextWithAnsi(this.view?.colored ?? "", width);
+    if (!this.view) return rows;
+    const { suffix, cap, theme, keyHint } = this.view;
+
+    if (cap >= 1 && rows.length > cap) {
+      // Same shape as pi's tool renderers: "... (N more lines, ctrl+o to expand)".
+      const marker =
+        theme.fg("muted", `... (${rows.length - cap} more lines, `) +
+        keyHint("app.tools.expand", "to expand") +
+        theme.fg("muted", ")");
+      return [...rows.slice(0, cap), marker + suffix];
+    }
+    if (suffix && rows.length > 0) rows[rows.length - 1] += suffix;
+    return rows;
+  }
+}
 
 // The bundled bash grammar colors these words (derived empirically from
 // highlightCode): control keywords, literals, and bash + zsh builtins.
@@ -47,9 +122,13 @@ const BUILTIN_WORDS = [
   "zregexparse", "zsocket", "zstyle", "ztcp",
 ];
 
-// A keyword-looking word preceded by one of these is never real keyword
-// usage: /usr/local, ~/.local/share, --help, NODE_ENV=test.
-const NON_COMMAND_DELIMITERS = ["/", ".", "-", "="];
+// A keyword-looking word preceded by "/", ".", "-" or "=" is never real
+// keyword usage: /usr/local, ~/.local/share, --help, NODE_ENV=test. Prefix
+// match, no word boundary: alternation order decides "/done" (masks "do").
+const AFTER_DELIMITER_RE = new RegExp(
+  `([/.=-])(${[...CONTROL_KEYWORDS, ...BUILTIN_WORDS].join("|")})`,
+  "g",
+);
 
 // Words that legitimately introduce a following command: the word after
 // them stays colored ("while read -r x", "if true", "sudo env").
@@ -87,59 +166,55 @@ type MaskEntry = { text: string; asString?: boolean };
 
 function extractHeredocBodies(command: string, register: (body: string) => string): string {
   const lines = command.split("\n");
-  const out: string[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const line = lines[i];
-    const m = line.match(HEREDOC_START_RE);
-    if (m) {
-      const delim = m[1] ?? m[2];
-      let end = -1;
-      for (let j = i + 1; j < lines.length; j++) {
-        if (lines[j].trim() === delim) {
-          end = j;
-          break;
-        }
-      }
-      if (end > i + 1) {
-        // Body and terminator both restore as string-colored so quoted
-        // heredocs match the native unquoted rendering (green delimiters
-        // and body).
-        out.push(line, register(lines.slice(i + 1, end).join("\n")), register(lines[end]));
-        i = end + 1;
-        continue;
-      }
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(HEREDOC_START_RE);
+    if (!m) continue;
+    const delim = m[1] ?? m[2];
+    const end = lines.findIndex((line, j) => j > i && line.trim() === delim);
+    if (end > i + 1) {
+      // Body and terminator both restore as string-colored so quoted
+      // heredocs match the native unquoted rendering (green delimiters and
+      // body). They collapse to two entries, which the loop then skips.
+      lines.splice(i + 1, end - i, register(lines.slice(i + 1, end).join("\n")), register(lines[end]));
+      i += 2;
     }
-    out.push(line);
-    i++;
   }
-  return out.join("\n");
+  return lines.join("\n");
 }
 
 function maskNonCommandKeywords(command: string): { masked: string; words: MaskEntry[] } {
   const words: MaskEntry[] = [];
-  const nextMask = (entry: MaskEntry) => {
-    if (words.length >= MASK_LIMIT) return entry.text;
-    words.push(entry);
+  const mask = (text: string, asString?: boolean) => {
+    if (words.length >= MASK_LIMIT) return text;
+    words.push({ text, asString });
     return String.fromCharCode(MASK_BASE + words.length - 1);
   };
 
-  let masked = extractHeredocBodies(command, (body) => nextMask({ text: body, asString: true }));
-  for (const word of [...CONTROL_KEYWORDS, ...BUILTIN_WORDS]) {
-    for (const delim of NON_COMMAND_DELIMITERS) {
-      masked = masked.replaceAll(delim + word, () => delim + nextMask({ text: word }));
-    }
-  }
-  masked = masked.replace(ARGUMENT_POSITION_RE, (_match, word: string) => nextMask({ text: word }));
+  const masked = extractHeredocBodies(command, (body) => mask(body, true))
+    .replace(AFTER_DELIMITER_RE, (_m, delim: string, word: string) => delim + mask(word))
+    .replace(ARGUMENT_POSITION_RE, (_m, word: string) => mask(word));
   return { masked, words };
 }
 
-function unmaskPathSegments(styled: string, words: MaskEntry[], theme: { fg: (color: string, text: string) => string }): string {
+function unmask(styled: string, words: MaskEntry[], theme: Theme): string {
   return styled.replace(/[\uE000-\uE0FF]/g, (ch) => {
     const entry = words[ch.charCodeAt(0) - MASK_BASE];
     if (!entry) return "";
     return entry.asString ? theme.fg("syntaxString", entry.text) : entry.text;
   });
+}
+
+/** Highlighted command text, without the "$ " prefix. */
+function highlightCommand(command: unknown, theme: Theme): string {
+  if (typeof command !== "string") return theme.fg("error", "[invalid command arg]");
+  // Arguments still streaming in.
+  if (command === "") return theme.fg("toolOutput", "...");
+  // Highlight as a single block so multi-line constructs (heredocs, line
+  // continuations) tokenize correctly. Bold composes with the token colors
+  // because theme.fg() resets only the foreground (\x1b[39m), never the full
+  // SGR state.
+  const { masked, words } = maskNonCommandKeywords(command);
+  return unmask(theme.bold(highlightCode(masked, "bash").join("\n")), words, theme);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -153,37 +228,21 @@ export default function (pi: ExtensionAPI) {
       ...base,
 
       renderCall(args, theme, context) {
-        // The built-in renderCall starts the row's elapsed timer and returns
-        // the reusable Text component; fall back if no base renderer exists.
-        const text =
-          (base?.renderCall?.(args, theme, context) as Text | undefined) ??
-          context.lastComponent ??
-          new Text("", 0, 0);
-        const prefix = theme.fg("toolTitle", theme.bold("$ "));
-        const command = args?.command;
+        // Run the built-in renderCall so the row's elapsed timer starts; it
+        // reuses context.lastComponent, which is our component on later calls.
+        base?.renderCall?.(args, theme, context);
 
-        let line: string;
-        if (typeof command !== "string") {
-          line = prefix + theme.fg("error", "[invalid command arg]");
-        } else if (command === "") {
-          // Arguments still streaming in.
-          line = prefix + theme.fg("toolOutput", "...");
-        } else {
-          // Highlight as a single block so multi-line constructs (heredocs,
-          // line continuations) tokenize correctly. Bold composes with the
-          // token colors because theme.fg() resets only the foreground
-          // (\x1b[39m), never the full SGR state.
-          const { masked, words } = maskNonCommandKeywords(command);
-          const highlighted = theme.bold(highlightCode(masked, "bash").join("\n"));
-          line = prefix + unmaskPathSegments(highlighted, words, theme);
-        }
-
-        if (args?.timeout) {
-          line += theme.fg("muted", ` (timeout ${args.timeout}s)`);
-        }
-
-        text.setText(line);
-        return text;
+        const { command, timeout } = (args ?? {}) as { command?: unknown; timeout?: number };
+        const component =
+          context.lastComponent instanceof FoldedCommand ? context.lastComponent : new FoldedCommand();
+        component.view = {
+          colored: theme.fg("toolTitle", theme.bold("$ ")) + highlightCommand(command, theme),
+          suffix: timeout ? theme.fg("muted", ` (timeout ${timeout}s)`) : "",
+          cap: context.expanded ? 0 : commandLines(),
+          theme,
+          keyHint: context.keyHint,
+        };
+        return component;
       },
     };
   });
