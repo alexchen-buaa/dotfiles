@@ -163,8 +163,8 @@ return {
   },
 
   -- Seamless navigation between tmux/Rex panes and vim splits.
-  -- Under Rex (without tmux), moving past the edge split hands off to `rex focus`;
-  -- the Rex side lives in config/rex/init.lua.
+  -- Under Rex (without tmux), moving past the edge split hands off to Rex's
+  -- focus_pane action, which picks the pane (config/rex/init.lua).
   {
     "christoomey/vim-tmux-navigator",
     lazy = false,
@@ -177,14 +177,14 @@ return {
       }
       for key, dir in pairs(dirs) do
         local function navigate()
-          if vim.env.TMUX or not vim.env.REX_SESSION then
+          if vim.env.TMUX or not vim.env.REX_BLOCK then
             vim.cmd("TmuxNavigate" .. dir[1])
             return
           end
           local win = vim.api.nvim_get_current_win()
           vim.cmd("wincmd " .. key)
           if win == vim.api.nvim_get_current_win() then
-            vim.system({ "rex", "focus", "-s", vim.env.REX_SESSION, dir[2] })
+            vim.system({ "rex", "do", "focus_pane", "direction=" .. dir[2] })
           end
         end
         vim.keymap.set("n", "<C-" .. key .. ">", navigate, { silent = true })

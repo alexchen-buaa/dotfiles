@@ -2,135 +2,26 @@
 -- Rex "tabs" are tmux windows; "panes" are tmux panes. List the built-ins with
 -- `rex -C <client> actions` and check this file with `rex config check`.
 --
+-- Custom actions live in modules next to this file; every binding is here.
+--
 -- Prefer the app's own actions: they keep the app and the server in step.
 -- Changing tabs or focus from Lua on the server can leave the app showing one
 -- tab while keys go to another.
 local PREFIX = "ctrl+a"
-local TERMINAL = "com.superlogical.terminal"
 
 local function map(key, action, args)
   rex.bind(PREFIX .. ">" .. key, action, args)
 end
 
-local function must(result, err)
-  if err ~= nil then
-    error(err, 0)
-  end
-  return result
-end
+require("panes")
 
-local function foreground(ctx)
-  if not ctx.block_id then
-    return nil
-  end
-  local process = rex.block.call(TERMINAL, "process", { block_id = ctx.block_id })
-  return process and process.foreground
-end
-
--- Same test as vim-tmux-navigator's is_vim, plus emacs
-local function is_editor(fg)
-  local name = fg and fg.name and fg.name:lower():gsub("diff$", "")
-  if not name then
-    return false
-  end
-  return name:match("^g?view$") or name:match("^g?n?vim?x?$") or name:find("emacs", 1, true)
-end
-
--- Tiled panes of a layout tree, in order (left-to-right, top-to-bottom)
-local function collect_panes(node, out)
-  if node.block_id then
-    table.insert(out, node.block_id)
-  elseif node.split then
-    collect_panes(node.split.before, out)
-    collect_panes(node.split.after, out)
-  end
-  return out
-end
-
--- Smart pane switching (vim-tmux-navigator): editors get the key and move
--- between their own splits; anything else moves between Rex panes. The nvim
--- side, handing off at the edge with `rex focus`, is in
--- config/nvim/lua/plugins/navigation.lua.
-rex.action{
-  name = "navigate",
-  title = "Navigate Pane (vim-aware)",
-  args = { direction = "string", key = "string" },
-  run = function(ctx, args)
-    if is_editor(foreground(ctx)) then
-      rex.client.queue("pane.send_key", { key = args.key })
-    else
-      rex.client.queue("pane.focus", { direction = args.direction })
-    end
-  end,
-}
-
--- tmux swap-pane -U / -D: trade places with the previous / next pane in layout
--- order, wrapping. (pane.move goes by direction instead, which does nothing
--- when no pane lies that way.)
-rex.action{
-  name = "swap_pane",
-  title = "Swap Pane with Previous/Next",
-  args = { offset = "integer" },
-  run = function(ctx, args)
-    local view = must(rex.session.view{})
-    for _, window in ipairs(view.windows) do
-      if window.window_id == view.active_window_id then
-        local panes = {}
-        for _, layer in ipairs(window.layers) do
-          if layer.kind == "tiled" then
-            collect_panes(layer.layout, panes)
-          end
-        end
-        for i, block_id in ipairs(panes) do
-          if block_id == ctx.block_id and #panes > 1 then
-            local other = panes[(i - 1 + args.offset) % #panes + 1]
-            must(rex.session.swap_blocks{ block_id = block_id, other_block_id = other })
-            return
-          end
-        end
-      end
-    end
-  end,
-}
-
--- tmux display-popup: a centred floating shell in the current directory
-rex.action{
-  name = "popup",
-  title = "Popup Shell",
-  keywords = "float scratch layer",
-  run = function(ctx)
-    local fg = foreground(ctx)
-    return must(rex.session.new_layer{
-      bounds = { 0.2, 0.2, 0.6, 0.6 },
-      focus = true,
-      layout = rex.layout.block{
-        flavor = "com.superlogical.terminal.shell",
-        options = { cwd = fg and fg.cwd },
-      },
-    })
-  end,
-}
-
--- tmux `bind -r` resize: the first press resizes, then plain hjkl keep going
--- until Escape or Enter. (pane.resize alone only repeats while held.)
-rex.mode("resize", { exclusive = true })
-
-rex.action{
-  name = "resize_repeat",
-  title = "Resize Pane (repeatable)",
-  args = { direction = "string" },
-  run = function(_, args)
-    rex.client.queue("pane.resize", { direction = args.direction })
-    rex.client.queue("client.mode.enter", { name = "resize" })
-  end,
-}
-
+-- Pane navigation and repeatable resize
 for key, direction in pairs{ h = "left", j = "down", k = "up", l = "right" } do
   rex.bind("ctrl+" .. key, "navigate", { direction = direction, key = "ctrl+" .. key })
 
   map(key, "resize_repeat", { direction = direction })
-  map("shift+" .. key, "pane.focus", { direction = direction })
-  map(direction, "pane.focus", { direction = direction })
+  map("shift+" .. key, "focus_pane", { direction = direction })
+  map(direction, "focus_pane", { direction = direction })
 
   rex.bind("resize/" .. key, "pane.resize", { direction = direction })
   rex.bind("resize/shift+" .. key, "pane.resize", { direction = direction, amount = 15 })
@@ -167,7 +58,8 @@ map("z", "pane.zoom")
 map("x", "pane.close")
 map("space", "pane.balance")
 map("shift+1", "pane.move_to_new_tab") -- ! (break-pane)
-map("g", "popup")
+map("g", "pane.new_floating") -- display-popup
+map("[", "pane.copy_mode.enter")
 
 -- Rex extras
 map("shift+;", "client.palette.toggle") -- : (command prompt)
