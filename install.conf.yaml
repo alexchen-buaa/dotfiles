@@ -41,6 +41,8 @@
                 path: config/yazi
         ~/.config/nvim:
                 path: config/nvim
+        ~/.config/moxide:
+                path: config/moxide
         ~/.config/pip:
                 path: config/pip
         ~/.config/rex:

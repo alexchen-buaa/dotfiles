@@ -1,0 +1,7 @@
+# markdown-oxide (Obsidian vault LSP) global settings.
+# These can't be passed from the nvim LSP config: the server only reads
+# ~/.config/moxide/settings.toml and <vault>/.moxide.toml.
+
+# Warnings for links to notes that don't exist yet. Re-checked against the
+# whole vault on every edit, which kept ~0.2 cores busy while typing.
+unresolved_diagnostics = false

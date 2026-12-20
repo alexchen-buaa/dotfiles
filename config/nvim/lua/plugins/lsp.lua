@@ -22,6 +22,7 @@ return {
           "bashls",
           "lua_ls",
           "texlab",
+          "markdown_oxide",
         },
         automatic_installation = true,
       })
@@ -71,6 +72,20 @@ return {
         handlers = {
           ['textDocument/publishDiagnostics'] = function() end,
         },
+      })
+
+      -- markdown-oxide: Obsidian vaults only (default root markers include .git,
+      -- which would start it on every README in a repo)
+      vim.lsp.config('markdown_oxide', {
+        root_markers = { '.obsidian' },
+        workspace_required = true,
+        -- Its semantic tokens (link highlighting) re-resolve every link against
+        -- the whole vault, and nvim re-requests them on each edit: on a ~2k-note
+        -- vault that kept ~1.2 cores busy while typing. Treesitter and markview
+        -- already highlight links.
+        on_attach = function(client)
+          client.server_capabilities.semanticTokensProvider = nil
+        end,
       })
 
       local on_attach_ruff = function(client, _)
