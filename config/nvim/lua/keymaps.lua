@@ -22,3 +22,8 @@ vim.keymap.set({ 'n', 'v' }, 'gm', ai.mention, { desc = 'Copy @file mention' })
 vim.keymap.set({ 'n', 'v' }, 'gM', function()
   ai.mention({ absolute = true })
 end, { desc = 'Copy @file mention with absolute path' })
+
+-- Timestamp in command-line (filenames, :saveas, etc.)
+vim.keymap.set('c', '<C-t>', function()
+  return os.date('%Y%m%d-%H%M%S')
+end, { expr = true, desc = 'Insert timestamp' })
