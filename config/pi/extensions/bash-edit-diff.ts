@@ -24,11 +24,17 @@
  *   Work tree-moving commands (checkout/stash/reset/...) are skipped, matching
  *   Claude Code's heuristic.
  * - Ignored files stay out (node_modules, caches), like `git add -A`.
+ * - Files targeted by `edit`/`write` calls running in parallel with the bash
+ *   call stay out too: those tools already show their own diff.
+ * - Outside any repository, repositories nested a few levels below cwd are
+ *   snapshotted instead (pi runs every bash call at cwd, so a `cd nested`
+ *   inside the command would otherwise go unseen).
  */
 
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
-import { tmpdir } from "node:os";
+import { mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readdir } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
 import {
   getAgentDir,
   renderDiff,
@@ -87,6 +93,13 @@ const MAX_PATCH_BYTES = 4 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 30_000;
 const DIR_PREFIX = "pi-bash-edit-diff-";
 
+/** Nested-repo scan, used only when cwd is outside any repository. */
+const NESTED_DEPTH = 3;
+const NESTED_MAX_DIRS = 400;
+const NESTED_MAX_REPOS = 8;
+const NESTED_TTL_MS = 60_000;
+const SKIP_DIRS = new Set([".git", "node_modules", ".venv", "venv", "target", "__pycache__", ".cache", ".Trash"]);
+
 /**
  * Commands that move the work tree themselves. A before/after diff would
  * describe the checkout, merge or reset rather than the command's edits, so
@@ -105,22 +118,66 @@ interface DiffData {
   skipped: boolean;
   /** Patch exceeded MAX_PATCH_BYTES: files carry counts but no hunks. */
   pathsOnly?: boolean;
+  /** Changed files left out because a parallel edit/write call targeted them. */
+  omitted?: number;
 }
 
 interface Repo {
   /** Work tree root. */
   root: string;
+  /** `root` with symlinks resolved, for matching edit/write paths. */
+  realRoot: string;
   /** Throwaway GIT_DIR + index + borrowed objects. */
   privateDir: string;
 }
 
+interface Target {
+  repo: Repo;
+  /** Path of the repo relative to cwd, prepended to file paths; "" for cwd's own repo. */
+  prefix: string;
+  before?: string | null;
+}
+
 interface CallState {
-  repo: Repo | null;
-  before: string | null;
+  targets: Target[];
   /** Captured at tool_call: tool_execution_end carries no args. */
   treeMoving: boolean;
   /** True once this call incremented inFlight, so the decrement is symmetric. */
   counted: boolean;
+  /**
+   * Real paths of edit/write calls that overlapped this call. pi prepares
+   * every call of a parallel batch (running `tool_call` hooks) before any
+   * executes, so their changes land between this call's snapshots; those
+   * tools already render their own diff.
+   */
+  excluded: Set<string>;
+}
+
+/** Built-in tools that write one known file (`input.path`) and show their own diff. */
+const FILE_WRITERS = new Set(["edit", "write"]);
+
+/**
+ * Resolve symlinks on the longest existing ancestor: `write` may create the
+ * file and its parent directories, and work trees are often reached through
+ * symlinks (dotfiles).
+ */
+function realPath(path: string): string {
+  const rest: string[] = [];
+  for (let p = path; ; p = dirname(p)) {
+    try {
+      return join(realpathSync(p), ...rest);
+    } catch {
+      if (dirname(p) === p) return path;
+      rest.unshift(basename(p));
+    }
+  }
+}
+
+/** `input.path` resolved the way pi's edit/write tools do (`@` prefix, `~`, cwd-relative). */
+function toolPath(path: string, cwd: string): string {
+  let p = path.startsWith("@") ? path.slice(1) : path;
+  if (p === "~" || p.startsWith("~/")) p = join(homedir(), p.slice(1));
+  return realPath(resolve(cwd, p));
 }
 
 /** Hard cap on stored patch lines, so one generator cannot flood the session. */
@@ -277,6 +334,28 @@ function sweepStaleDirs(): void {
   }
 }
 
+/**
+ * Repository roots below `base` (excluding `base`), breadth-first with one
+ * parallel readdir per level. A `.git` entry (dir or worktree file) marks a
+ * root and stops descent; symlinks and SKIP_DIRS are never entered.
+ */
+async function findNestedRepos(base: string): Promise<string[]> {
+  const found: string[] = [];
+  let level = [base];
+  let budget = NESTED_MAX_DIRS;
+  for (let depth = 0; depth <= NESTED_DEPTH && level.length > 0 && budget > 0; depth++) {
+    const dirs = level.slice(0, budget);
+    budget -= dirs.length;
+    const listings = await Promise.all(dirs.map((dir) => readdir(dir, { withFileTypes: true }).catch(() => [])));
+    level = [];
+    listings.forEach((entries, i) => {
+      if (depth > 0 && entries.some((e) => e.name === ".git")) found.push(dirs[i]);
+      else for (const e of entries) if (e.isDirectory() && !SKIP_DIRS.has(e.name)) level.push(join(dirs[i], e.name));
+    });
+  }
+  return found.slice(0, NESTED_MAX_REPOS);
+}
+
 /** Create a private GIT_DIR that borrows `objects` from the real repository. */
 function createPrivateDir(objects: string, sha256: boolean): string | null {
   const dir = join(tmpdir(), `${DIR_PREFIX}${process.pid}-${Math.random().toString(16).slice(2, 10)}`);
@@ -347,6 +426,10 @@ function renderEntry(
   }
 
   if (data.pathsOnly) row(bullet + theme.fg("dim", "patch too large to show; file list only"));
+  if (data.omitted) {
+    const n = data.omitted === 1 ? "1 file" : `${data.omitted} files`;
+    row(bullet + theme.fg("dim", `${n} changed by a parallel edit/write call not shown`));
+  }
   if (data.moreFiles > 0) {
     const more = data.moreFiles === 1 ? "1 more file" : `${data.moreFiles} more files`;
     row(bullet + theme.fg("dim", `${more} changed`));
@@ -363,10 +446,14 @@ export default function (pi: ExtensionAPI) {
   /** Keyed by both cwd and work tree root. */
   const repos = new Map<string, Repo>();
   const calls = new Map<string, CallState>();
+  /** In-flight edit/write calls → real path of the file they target. */
+  const writers = new Map<string, string>();
   /** Serializes git index work per repo; concurrent `git add` would race. */
   const locks = new Map<string, Promise<unknown>>();
   /** Repos with a bash call currently in flight, for the "shared" note. */
   const inFlight = new Map<string, number>();
+  /** Nested repos per non-repo cwd; re-scanned after NESTED_TTL_MS to catch new repos. */
+  const nested = new Map<string, { at: number; targets: Target[] }>();
   let closed = false;
 
   function lock<T>(key: string, fn: () => Promise<T>): Promise<T> {
@@ -403,11 +490,24 @@ export default function (pi: ExtensionAPI) {
       const gitDir = isAbsolute(commonDir) ? commonDir : join(root, commonDir);
       const privateDir = createPrivateDir(join(gitDir, "objects"), format.stdout.trim() === "sha256");
       if (!privateDir) return null;
-      repo = { root, privateDir };
+      repo = { root, realRoot: realPath(root), privateDir };
       repos.set(root, repo);
     }
     repos.set(cwd, repo);
     return repo;
+  }
+
+  /** cwd's own repository, or else the repositories nested below it. */
+  async function targetsFor(cwd: string): Promise<Target[]> {
+    const own = await repoFor(cwd);
+    if (own) return [{ repo: own, prefix: "" }];
+    const hit = nested.get(cwd);
+    if (hit && Date.now() - hit.at < NESTED_TTL_MS) return hit.targets;
+    const dirs = await findNestedRepos(cwd);
+    const repos = await Promise.all(dirs.map(repoFor));
+    const targets = dirs.flatMap((dir, i) => (repos[i] ? [{ repo: repos[i], prefix: relative(cwd, dir) }] : []));
+    nested.set(cwd, { at: Date.now(), targets });
+    return targets;
   }
 
   /** Stage the whole work tree into the private index and return its tree id. */
@@ -449,26 +549,89 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    // Observe only: never block or rewrite the call.
+    if (FILE_WRITERS.has(event.toolName)) {
+      const path = (event.input as { path?: unknown }).path;
+      if (typeof path !== "string" || !path) return;
+      const abs = toolPath(path, ctx.cwd);
+      writers.set(event.toolCallId, abs);
+      // Bash calls prepared earlier in this batch run alongside this one.
+      for (const state of calls.values()) state.excluded.add(abs);
+      return;
+    }
     if (event.toolName !== "bash") return;
     const command = String((event.input as { command?: unknown }).command ?? "");
-    const state: CallState = { repo: null, before: null, treeMoving: TREE_MOVING.test(command), counted: false };
+    const state: CallState = {
+      targets: [],
+      treeMoving: TREE_MOVING.test(command),
+      counted: false,
+      // Edit/write calls prepared earlier in this batch run alongside this one.
+      excluded: new Set(writers.values()),
+    };
     calls.set(event.toolCallId, state);
 
-    state.repo = await repoFor(ctx.cwd);
-    if (!state.repo || state.treeMoving) return;
-
-    const { root } = state.repo;
-    inFlight.set(root, (inFlight.get(root) ?? 0) + 1);
+    const targets = await targetsFor(ctx.cwd);
+    state.targets = targets;
+    if (state.treeMoving) return;
+    for (const { repo } of targets) inFlight.set(repo.root, (inFlight.get(repo.root) ?? 0) + 1);
     state.counted = true;
-    state.before = await snapshotTree(state.repo);
+    // Fresh objects: `targets` may be the shared nested-scan cache.
+    state.targets = await Promise.all(targets.map(async (t) => ({ ...t, before: await snapshotTree(t.repo) })));
   });
+
+  /** Files changed in one repository since `before`, paths prefixed for display. */
+  async function diffTarget({ repo, prefix, before }: Target, excluded: Set<string>) {
+    if (!before) return null;
+    const after = await snapshotTree(repo);
+    if (!after || after === before) return null;
+
+    const shared = (inFlight.get(repo.root) ?? 0) > 1;
+    const range = ["--git-dir", repo.privateDir, "diff-tree", "-r", "--no-renames"];
+    const diff = await git(
+      [...range, "-p", "--no-color", "--no-ext-diff", "-U3", before, after],
+      undefined,
+      MAX_PATCH_BYTES,
+    );
+    let files: FileDiff[];
+    let pathsOnly = false;
+    if ("truncated" in diff && diff.truncated) {
+      const [names, counts] = await Promise.all([
+        git([...range, "-z", "--name-status", before, after]),
+        git([...range, "-z", "--numstat", before, after]),
+      ]);
+      if (names.code !== 0 || counts.code !== 0) return null;
+      files = parseFileList(names.stdout, counts.stdout);
+      pathsOnly = true;
+    } else if (diff.code === 0) files = parsePatch(diff.stdout);
+    else return null;
+
+    const kept = excluded.size ? files.filter((f) => !excluded.has(join(repo.realRoot, f.path))) : files;
+    if (prefix) for (const file of kept) file.path = join(prefix, file.path);
+    return { files: kept, omitted: files.length - kept.length, pathsOnly, shared };
+  }
+
+  /** Drop a bash call's bookkeeping; idempotent across tool_result / tool_execution_end. */
+  function release(toolCallId: string): CallState | undefined {
+    const state = calls.get(toolCallId);
+    calls.delete(toolCallId);
+    if (state?.counted) {
+      state.counted = false;
+      for (const { repo } of state.targets) {
+        const n = (inFlight.get(repo.root) ?? 1) - 1;
+        if (n <= 0) inFlight.delete(repo.root);
+        else inFlight.set(repo.root, n);
+      }
+    }
+    return state;
+  }
 
   pi.on("tool_result", async (event) => {
     if (event.toolName !== "bash") return;
     const state = calls.get(event.toolCallId);
-    calls.delete(event.toolCallId);
-    if (!state?.repo) return;
-    const repo = state.repo;
+    if (!state?.targets.length) {
+      release(event.toolCallId);
+      return;
+    }
 
     // `details` is persisted with the tool result and is never sent to the
     // model (providers read `content` only); keep the original fields.
@@ -481,49 +644,37 @@ export default function (pi: ExtensionAPI) {
 
     try {
       if (state.treeMoving) return withDiff({ files: [], moreFiles: 0, shared: false, skipped: true });
-      if (state.before === null) return;
 
-      const after = await snapshotTree(repo);
-      if (!after || after === state.before) return;
-
-      const shared = (inFlight.get(repo.root) ?? 0) > 1;
-      const range = ["--git-dir", repo.privateDir, "diff-tree", "-r", "--no-renames"];
-      const diff = await git(
-        [...range, "-p", "--no-color", "--no-ext-diff", "-U3", state.before, after],
-        undefined,
-        MAX_PATCH_BYTES,
-      );
-      let parsed: FileDiff[];
-      let pathsOnly = false;
-      if ("truncated" in diff && diff.truncated) {
-        const [names, counts] = await Promise.all([
-          git([...range, "-z", "--name-status", state.before, after]),
-          git([...range, "-z", "--numstat", state.before, after]),
-        ]);
-        if (names.code !== 0 || counts.code !== 0) return;
-        parsed = parseFileList(names.stdout, counts.stdout);
-        pathsOnly = true;
-      } else if (diff.code === 0) parsed = parsePatch(diff.stdout);
-      else return;
-
-      if (parsed.length === 0 || closed) return;
-      const files = parsed.slice(0, config().maxFiles);
+      // One failing repository must not hide the others' diffs.
+      const results = (
+        await Promise.all(state.targets.map((t) => diffTarget(t, state.excluded).catch(() => null)))
+      ).filter((r) => r !== null);
+      const all = results.flatMap((r) => r.files);
+      // Nothing left once parallel edits are removed: their own boxes cover it.
+      if (all.length === 0 || closed) return;
+      const files = all.slice(0, config().maxFiles);
+      const pathsOnly = results.some((r) => r.pathsOnly);
+      const omitted = results.reduce((n, r) => n + r.omitted, 0);
       return withDiff({
         files,
-        moreFiles: parsed.length - files.length,
-        shared,
+        moreFiles: all.length - files.length,
+        shared: results.some((r) => r.shared),
         skipped: false,
         ...(pathsOnly ? { pathsOnly } : {}),
+        ...(omitted ? { omitted } : {}),
       });
     } catch {
       // Never break the session for a display-only diff.
     } finally {
-      if (state.counted) {
-        const n = (inFlight.get(repo.root) ?? 1) - 1;
-        if (n <= 0) inFlight.delete(repo.root);
-        else inFlight.set(repo.root, n);
-      }
+      release(event.toolCallId);
     }
+  });
+
+  // Fires for every call, including ones a `tool_call` hook blocked, which
+  // never reach `tool_result`; without this their bookkeeping would leak.
+  pi.on("tool_execution_end", async (event) => {
+    writers.delete(event.toolCallId);
+    release(event.toolCallId);
   });
 
   pi.on("session_shutdown", async () => {
@@ -536,7 +687,9 @@ export default function (pi: ExtensionAPI) {
       }
     }
     repos.clear();
+    nested.clear();
     calls.clear();
+    writers.clear();
     inFlight.clear();
   });
 }
