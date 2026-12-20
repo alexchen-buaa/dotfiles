@@ -2,7 +2,6 @@
 
 # PATH setup
 export PATH="/Users/alexchen/ffmpeg/bin:$PATH"
-export PATH="/Users/alexchen/miniconda3/bin:$PATH"
 export PATH="/Users/alexchen/.local/bin:$PATH"
 export PATH="/usr/local/lib/ruby/gems/3.4.0/bin:$PATH"
 export PATH="/usr/local/opt/ruby/bin:$PATH"
