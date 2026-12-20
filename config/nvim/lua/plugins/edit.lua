@@ -93,15 +93,14 @@ return {
       local npairs = require("nvim-autopairs")
       npairs.setup()
 
-      local function is_tex_filetype()
-        local ft = vim.bo.filetype
-        return ft == "tex" or ft == "plaintex" or ft == "latex"
+      local mathzone = require("utils.mathzone")
+
+      local function is_math_filetype()
+        return mathzone.is_tex() or mathzone.is_markdown()
       end
 
-      local function in_tex_math()
-        return is_tex_filetype()
-          and vim.fn.exists("*vimtex#syntax#in_mathzone") == 1
-          and vim.fn["vimtex#syntax#in_mathzone"]() == 1
+      local function in_math_zone()
+        return is_math_filetype() and mathzone.in_math()
       end
 
       -- Keep quote pairing in TeX text, but let LuaSnip own `"` inside math.
@@ -109,7 +108,7 @@ return {
       if rules then
         for _, rule in ipairs(rules) do
           rule:with_pair(function()
-            if in_tex_math() then
+            if in_math_zone() then
               return false
             end
           end, 1)
@@ -123,7 +122,7 @@ return {
         if bracket_rules then
           for _, rule in ipairs(bracket_rules) do
             rule:with_pair(function(opts)
-              if is_tex_filetype() then
+              if is_math_filetype() then
                 return cond.not_before_regex("lr$", -1)(opts)
               end
             end, 1)
@@ -179,9 +178,20 @@ return {
 
       require("luasnip.loaders.from_vscode").lazy_load()
 
-      local tex_snippets = require("snippets.tex")
-      ls.add_snippets("tex", tex_snippets.regular, { key = "local_tex_regular" })
-      ls.add_snippets("tex", tex_snippets.auto, { type = "autosnippets", key = "local_tex_auto" })
+      -- Build a fresh snippet set per filetype: LuaSnip stamps ids onto snippet
+      -- objects, so the same objects must not be registered twice. (Not using
+      -- filetype_extend for markdown, which would also pull in friendly-snippets'
+      -- unconditional LaTeX snippets.)
+      local function load_tex_snippets()
+        package.loaded["snippets.tex"] = nil
+        return require("snippets.tex")
+      end
+
+      for _, ft in ipairs({ "tex", "markdown" }) do
+        local snippets = load_tex_snippets()
+        ls.add_snippets(ft, snippets.regular, { key = "local_" .. ft .. "_regular" })
+        ls.add_snippets(ft, snippets.auto, { type = "autosnippets", key = "local_" .. ft .. "_auto" })
+      end
       ls.filetype_extend("plaintex", { "tex" })
 
       vim.keymap.set({ "i", "s" }, "<C-l>", function()

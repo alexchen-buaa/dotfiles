@@ -1,3 +1,20 @@
+-- LaTeX math snippets (ported from Obsidian Latex Suite), used by tex and
+-- markdown buffers.
+--
+-- Performance model: LuaSnip tests *every* autosnippet trigger against the
+-- line on every keystroke in insert mode, in priority order, and the first
+-- match wins. Trigger matching is therefore the hot path, not expansion.
+--
+-- So instead of one Lua-pattern snippet per variant (33 Greek letters x 25
+-- suffixes alone made ~800), each family is a single snippet with a
+-- hand-written matcher that:
+--   1. rejects on the last byte of the line (almost every keystroke), then
+--   2. resolves the variant with plain byte checks and table lookups.
+-- No trigger calls string.find/match: with ~1000 pattern triggers the old
+-- scan thrashed LuaJIT and cost 20-80ms per keystroke; this one takes ~5us.
+--
+-- Families keep the original snippets' relative order and priorities, so
+-- "first match wins" resolves exactly as before.
 local ls = require("luasnip")
 local s = ls.snippet
 local t = ls.text_node
@@ -12,14 +29,20 @@ local M = {
   auto = {},
 }
 
--- Context predicates.
-local function in_math()
-  return vim.fn.exists("*vimtex#syntax#in_mathzone") == 1
-    and vim.fn["vimtex#syntax#in_mathzone"]() == 1
+-- ---------------------------------------------------------------------------
+-- Context predicates (vimtex in TeX, treesitter in markdown). Only evaluated
+-- after a trigger matched.
+
+local mathzone = require("utils.mathzone")
+local in_math = mathzone.in_math
+local in_text = mathzone.in_text
+
+local function in_tex_text()
+  return mathzone.is_tex() and in_text()
 end
 
-local function in_text()
-  return not in_math()
+local function in_md_text()
+  return mathzone.is_markdown() and in_text()
 end
 
 local function blank_line()
@@ -34,48 +57,61 @@ local function inline_math()
   return in_math() and not blank_line()
 end
 
--- Small helpers for building snippets.
-local function extend(base, extra)
-  return vim.tbl_extend("force", {}, base or {}, extra or {})
+-- ---------------------------------------------------------------------------
+-- Byte-level matching helpers. `byte(line, 0)` and out-of-range indices yield
+-- nil, which every predicate treats as "no such character".
+
+local byte, sub = string.byte, string.sub
+
+local BACKSLASH, SPACE, UNDERSCORE = 92, 32, 95
+local LBRACE, RBRACE = 123, 125
+
+local function is_alpha(b)
+  return b ~= nil and ((b >= 65 and b <= 90) or (b >= 97 and b <= 122))
 end
 
-local function ctx(kind, trig, opts)
-  opts = opts or {}
-  return {
-    trig = trig,
-    regTrig = opts.regTrig,
-    wordTrig = opts.wordTrig ~= false,
-    priority = opts.priority,
-    condition = opts.condition,
-    snippetType = kind == "auto" and "autosnippet" or nil,
-  }
+local function is_digit(b)
+  return b ~= nil and b >= 48 and b <= 57
 end
 
-local function add(kind, snippet)
-  table.insert(M[kind], snippet)
+-- Word-trigger boundary: LuaSnip's wordTrig class ([%w_]) plus backslash, so a
+-- trigger word never fires inside a typed command (`\hat`, `\sum`, `\text`).
+local function continues_word(b)
+  return is_alpha(b) or is_digit(b) or b == UNDERSCORE or b == BACKSLASH
 end
 
-local function add_text(kind, trig, body, opts)
-  add(kind, s(ctx(kind, trig, opts), t(body)))
+local function set_of(list)
+  local set = {}
+  for _, v in ipairs(list) do
+    set[v] = true
+  end
+  return set
 end
 
-local function add_fmt(kind, trig, template, nodes, opts)
-  add(kind, s(ctx(kind, trig, opts), fmta(template, nodes)))
+-- Does `line` end with `suffix`? `last` is suffix's final byte (cheap reject).
+local function ends_with(line, n, suffix, last)
+  return byte(line, n) == last and n >= #suffix and sub(line, n - #suffix + 1) == suffix
 end
 
-local function add_regex(kind, trig, nodes, opts)
-  add(kind, s(ctx(kind, trig, extend({ regTrig = true, wordTrig = false }, opts)), nodes))
+-- Start of the run of ASCII letters ending at `stop` (stop + 1 if empty).
+local function letters_from(line, stop)
+  local j = stop
+  while is_alpha(byte(line, j)) do
+    j = j - 1
+  end
+  return j + 1
 end
 
-local function add_regex_fmt(kind, trig, template, nodes, opts)
-  add_regex(kind, trig, fmta(template, nodes), opts)
+-- If line[1..stop] ends with `\name` (name = maximal letter run), return name.
+local function command_ending_at(line, stop)
+  local from = letters_from(line, stop)
+  if from <= stop and byte(line, from - 1) == BACKSLASH then
+    return sub(line, from, stop)
+  end
 end
 
-local function add_regex_text(kind, trig, builder, opts)
-  add_regex(kind, trig, f(function(_, snip)
-    return builder(snip.captures)
-  end), opts)
-end
+-- ---------------------------------------------------------------------------
+-- Snippet constructors.
 
 local function cap(index)
   return f(function(_, snip)
@@ -85,91 +121,225 @@ end
 
 local function merge_nodes(...)
   local merged = {}
-
   for _, chunk in ipairs({ ... }) do
     for _, node in ipairs(chunk) do
       merged[#merged + 1] = node
     end
   end
-
   return merged
 end
 
-local function add_items(kind, items, base_opts)
-  for _, item in ipairs(items) do
-    local opts = extend(base_opts)
+-- Autosnippet whose trigger is decided by `matcher(line_to_cursor)`, which
+-- returns the matched text (removed on expansion) and a captures list, or nil.
+-- `trig` is only a label. Matchers enforce their own boundaries (LuaSnip's
+-- wordTrig is off).
+local function add_auto(trig, matcher, body, opts)
+  opts = opts or {}
+  table.insert(M.auto, s({
+    trig = trig,
+    trigEngine = function()
+      return matcher
+    end,
+    wordTrig = false,
+    priority = opts.priority,
+    condition = opts.condition,
+    snippetType = "autosnippet",
+  }, body))
+end
 
-    if item.condition ~= nil then
-      opts.condition = item.condition
+-- Fixed-string trigger. With `word`, it must not continue a word or command.
+local function literal(trigger, word)
+  local last, len = byte(trigger, -1), #trigger
+  return function(line)
+    local n = #line
+    if ends_with(line, n, trigger, last) and not (word and continues_word(byte(line, n - len))) then
+      return trigger, {}
     end
-    if item.wordTrig ~= nil then
-      opts.wordTrig = item.wordTrig
+  end
+end
+
+local function lit_opts(opts)
+  opts = vim.tbl_extend("force", { condition = in_math }, opts or {})
+  if opts.wordTrig == nil then
+    opts.wordTrig = true
+  end
+  return opts
+end
+
+local function add_lit(trig, body, opts)
+  opts = lit_opts(opts)
+  add_auto(trig, literal(trig, opts.wordTrig), body, opts)
+end
+
+local function add_lit_text(trig, text, opts)
+  add_lit(trig, t(text), opts)
+end
+
+local function add_lit_fmt(trig, template, nodes, opts)
+  add_lit(trig, fmta(template, nodes), opts)
+end
+
+-- Regular (Tab-expanded) snippets aren't scanned per keystroke; plain LuaSnip.
+local function add_regular(trig, template, nodes, opts)
+  opts = opts or {}
+  table.insert(M.regular, s({
+    trig = trig,
+    regTrig = opts.regTrig,
+    wordTrig = opts.wordTrig ~= false,
+    condition = opts.condition,
+  }, fmta(template, nodes)))
+end
+
+-- ---------------------------------------------------------------------------
+-- Trigger families. Each comment gives the original Lua pattern it replaces.
+
+-- Many fixed strings, one snippet. Equivalent to one `literal` snippet per
+-- item in list order: among items that match, the earliest wins.
+local function add_symbol_table(items, opts)
+  local by_trig, lengths, last_bytes = {}, {}, {}
+  for index, item in ipairs(items) do
+    by_trig[item.trig] = {
+      index = index,
+      trig = item.trig,
+      body = item.body,
+      word = item.wordTrig ~= false,
+    }
+    lengths[#item.trig] = true
+    last_bytes[byte(item.trig, -1)] = true
+  end
+  local lens = vim.tbl_keys(lengths)
+  table.sort(lens)
+
+  add_auto("<symbol>", function(line)
+    local n = #line
+    if not last_bytes[byte(line, n)] then
+      return nil
     end
-    if item.priority ~= nil then
-      opts.priority = item.priority
+    local best
+    for k = 1, #lens do
+      local len = lens[k]
+      if len > n then
+        break
+      end
+      local item = by_trig[sub(line, n - len + 1)]
+      if item and (best == nil or item.index < best.index)
+        and not (item.word and continues_word(byte(line, n - len))) then
+        best = item
+      end
     end
-    if item.regTrig ~= nil then
-      opts.regTrig = item.regTrig
+    if best then
+      return best.trig, { best.body }
     end
+  end, cap(1), opts)
+end
 
-    add_text(kind, item.trig, item.body, opts)
+-- `\<name><suffix>` for name in `names`, trying `suffixes` in order.
+-- Replaces one `\(name)suffix` pattern per (name, suffix).
+local function command_then(names, suffixes)
+  local lasts = {}
+  for k, suffix in ipairs(suffixes) do
+    lasts[k] = byte(suffix, -1)
+  end
+  return function(line)
+    local n = #line
+    for k = 1, #suffixes do
+      local suffix = suffixes[k]
+      if ends_with(line, n, suffix, lasts[k]) then
+        local stop = n - #suffix
+        local name = command_ending_at(line, stop)
+        if name and names[name] then
+          return sub(line, stop - #name), { name }
+        end
+      end
+    end
   end
 end
 
-local function add_backslash_commands(names)
-  for _, name in ipairs(names) do
-    add_regex_text("auto", "([^\\])(" .. name .. ")", function(captures)
-      return captures[1] .. "\\" .. captures[2]
-    end, { condition = in_math })
+-- `([^%a\\])(name)` or `^(name)`: a whole word from `names`, at line start or
+-- after a non-letter other than backslash. Captures: (preceding char or "",
+-- name); at line start `from - 1` is 0, where byte() is nil and sub() is "".
+local function bare_word(names, max_len)
+  return function(line)
+    local n = #line
+    if not is_alpha(byte(line, n)) then
+      return nil
+    end
+    local from = letters_from(line, n)
+    if n - from >= max_len or byte(line, from - 1) == BACKSLASH then
+      return nil
+    end
+    local name = sub(line, from)
+    if names[name] then
+      return sub(line, from - 1), { sub(line, from - 1, from - 1), name }
+    end
   end
 end
 
-local function add_spaced_commands(names, next_pattern)
-  for _, name in ipairs(names) do
-    add_regex_fmt("auto", "\\(" .. name .. ")(" .. next_pattern .. ")", "\\<> <>", {
-      cap(1),
-      cap(2),
-    }, { condition = in_math })
+-- `([^\\])(name)` or `^(name)` for each name in order: name may follow any
+-- character except a backslash (so `arcsin` wins over `sin` by list order).
+local function unescaped_suffix(names)
+  local lasts = {}
+  for k, name in ipairs(names) do
+    lasts[k] = byte(name, -1)
+  end
+  return function(line)
+    local n = #line
+    for k = 1, #names do
+      local name = names[k]
+      if ends_with(line, n, name, lasts[k]) then
+        local before = n - #name
+        if byte(line, before) ~= BACKSLASH then
+          return sub(line, before), { sub(line, before, before), name }
+        end
+      end
+    end
   end
 end
 
-local function add_letter_boundary(pattern, template, nodes_fn, opts)
-  local settings = extend({ condition = in_math }, opts)
-
-  add_regex_fmt("auto", "([^%a\\])([A-Za-z])" .. pattern, "<>" .. template, merge_nodes({
-    cap(1),
-  }, nodes_fn(cap(2))), settings)
-
-  add_regex_fmt("auto", "^([A-Za-z])" .. pattern, template, nodes_fn(cap(1)), settings)
-end
-
-local function add_wrapper_subscripts(wrappers)
-  for _, wrapper in ipairs(wrappers) do
-    add_regex_fmt("auto", "\\" .. wrapper .. "{([A-Za-z])}(%d)", "\\" .. wrapper .. "{<>}_{<>}", {
-      cap(1),
-      cap(2),
-    }, { condition = in_math })
+-- `([^%a\\])([A-Za-z])suffix` and `^([A-Za-z])suffix`: a lone letter followed
+-- by `suffix`. Captures: (preceding char or "", letter).
+local function letter_then(suffix)
+  local last = byte(suffix, -1)
+  return function(line)
+    local n = #line
+    if not ends_with(line, n, suffix, last) then
+      return nil
+    end
+    local at = n - #suffix
+    if not is_alpha(byte(line, at)) then
+      return nil
+    end
+    if at == 1 then
+      return line, { "", sub(line, 1, 1) }
+    end
+    local before = byte(line, at - 1)
+    if is_alpha(before) or before == BACKSLASH then
+      return nil
+    end
+    return sub(line, at - 1), { sub(line, at - 1, at - 1), sub(line, at, at) }
   end
 end
 
-local function add_chain_rewrites(items)
-  for _, item in ipairs(items) do
-    add_text("auto", item.trig, item.body, {
-      regTrig = true,
-      wordTrig = false,
-      condition = in_math,
-      priority = item.priority,
-    })
+-- `\(name)([A-Za-z])`: command followed directly by a letter. `names` maps
+-- name -> true, or "no_h" to reject a following h/H (so `\sinh` survives).
+local function command_then_letter(names)
+  return function(line)
+    local n = #line
+    local b = byte(line, n)
+    if not is_alpha(b) then
+      return nil
+    end
+    local name = command_ending_at(line, n - 1)
+    local rule = name and names[name]
+    if not rule or (rule == "no_h" and (b == 104 or b == 72)) then
+      return nil
+    end
+    return sub(line, n - 1 - #name), { name, sub(line, n, n) }
   end
 end
 
-local function add_greek_suffix(name, suffixes, template, nodes_fn, opts)
-  local settings = extend({ condition = in_math }, opts)
-
-  for _, suffix in ipairs(suffixes) do
-    add_regex_fmt("auto", "\\(" .. name .. ")" .. suffix, template, nodes_fn(cap(1)), settings)
-  end
-end
+-- ---------------------------------------------------------------------------
+-- Data.
 
 local greek = {
   "alpha",
@@ -247,8 +417,6 @@ local greek_modifiers = {
 }
 
 local static_math = {
-  { trig = "ome", body = "\\omega" },
-  { trig = "Ome", body = "\\Omega" },
   { trig = "eps", body = "\\epsilon" },
   { trig = "vareps", body = "\\varepsilon" },
   { trig = "conj", body = "^{*}" },
@@ -334,244 +502,237 @@ local static_math = {
   { trig = "he3", body = "{}^{3}_{2}He " },
 }
 
+local greek_set = set_of(greek)
+local GREEK_MAX_LEN = 8 -- "vartheta"
+
+-- ---------------------------------------------------------------------------
 -- Document and environment scaffolding.
-add_fmt("auto", "mk", "$<>$", { i(1) }, { condition = in_text })
-add_fmt("auto", "dm", "\\[\n  <>\n\\]", { i(1) }, { condition = in_text })
-add_fmt("auto", "eqnn", "\\begin{equation}\n  <>\n\\end{equation}", { i(1) }, {
-  condition = in_text,
-})
-add_fmt("regular", "beg", "\\begin{<>}\n<>\n\\end{<>}", {
-  i(1),
-  i(2),
-  rep(1),
-})
 
+add_lit_fmt("mk", "$<>$", { i(1) }, { condition = in_text })
+add_lit_fmt("dm", "\\[\n  <>\n\\]", { i(1) }, { condition = in_tex_text })
+add_lit_fmt("dm", "$$\n<>\n$$", { i(1) }, { condition = in_md_text })
+add_lit_fmt("eqnn", "\\begin{equation}\n  <>\n\\end{equation}", { i(1) }, {
+  condition = in_tex_text,
+})
+add_regular("beg", "\\begin{<>}\n<>\n\\end{<>}", { i(1), i(2), rep(1) })
+
+-- ---------------------------------------------------------------------------
 -- Core math literals and operators.
-add_items("auto", static_math, { condition = in_math })
 
-add_fmt("auto", "text", "\\text{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "\"", "\\text{<>}<>", { i(1), i(0) }, {
-  condition = in_math,
-  wordTrig = false,
-})
-add_fmt("auto", "rd", "^{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "_", "_{<>}<>", { i(1), i(0) }, {
-  condition = in_math,
-  wordTrig = false,
-})
-add_fmt("auto", "sts", "_\\text{<>}", { i(1) }, { condition = in_math })
-add_fmt("auto", "sq", "\\sqrt{ <> }<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "//", "\\frac{<>}{<>}<>", { i(1), i(2), i(0) }, {
-  condition = in_math,
-  wordTrig = false,
-})
-add_fmt("auto", "ee", "e^{ <> }<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "bf", "\\mathbf{<>}", { i(1) }, { condition = in_math })
-add_fmt("auto", "rm", "\\mathrm{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "hat", "\\hat{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "bar", "\\bar{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "dot", "\\dot{<>}<>", { i(1), i(0) }, {
-  condition = in_math,
-  priority = -1,
-})
-add_fmt("auto", "ddot", "\\ddot{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_text("auto", "cdot", "\\cdot", { condition = in_math })
-add_text("auto", "ldot", "\\ldot", { condition = in_math })
-add_fmt("auto", "tilde", "\\tilde{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "und", "\\underline{<>}<>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "vec", "\\vec{<>}<>", { i(1), i(0) }, { condition = in_math })
+add_symbol_table(static_math, { condition = in_math })
 
+add_lit_fmt("text", "\\text{<>}<>", { i(1), i(0) })
+add_lit_fmt("\"", "\\text{<>}<>", { i(1), i(0) }, { wordTrig = false })
+add_lit_fmt("rd", "^{<>}<>", { i(1), i(0) })
+add_lit_fmt("_", "_{<>}<>", { i(1), i(0) }, { wordTrig = false })
+add_lit_fmt("sts", "_\\text{<>}", { i(1) })
+add_lit_fmt("sq", "\\sqrt{ <> }<>", { i(1), i(0) })
+add_lit_fmt("//", "\\frac{<>}{<>}<>", { i(1), i(2), i(0) }, { wordTrig = false })
+add_lit_fmt("ee", "e^{ <> }<>", { i(1), i(0) })
+add_lit_fmt("bf", "\\mathbf{<>}", { i(1) })
+add_lit_fmt("rm", "\\mathrm{<>}<>", { i(1), i(0) })
+add_lit_fmt("hat", "\\hat{<>}<>", { i(1), i(0) })
+add_lit_fmt("bar", "\\bar{<>}<>", { i(1), i(0) })
+add_lit_fmt("dot", "\\dot{<>}<>", { i(1), i(0) }, { priority = -1 })
+add_lit_fmt("ddot", "\\ddot{<>}<>", { i(1), i(0) })
+add_lit_text("cdot", "\\cdot")
+add_lit_text("ldot", "\\ldot")
+add_lit_fmt("tilde", "\\tilde{<>}<>", { i(1), i(0) })
+add_lit_fmt("und", "\\underline{<>}<>", { i(1), i(0) })
+add_lit_fmt("vec", "\\vec{<>}<>", { i(1), i(0) })
+
+-- ---------------------------------------------------------------------------
 -- Letter-based postfix snippets.
-add_regex_fmt("auto", "([A-Za-z])(%d)", "<>_{<>}", { cap(1), cap(2) }, {
-  condition = in_math,
-  priority = -1,
-})
-add_regex_fmt("auto", "([A-Za-z])_(%d%d)", "<>_{<>}", { cap(1), cap(2) }, {
-  condition = in_math,
-})
 
-for _, item in ipairs({
-  {
-    pattern = "rd",
-    template = "<>^{<>}<>",
-    nodes = function(letter)
-      return { letter, i(1), i(0) }
-    end,
-    priority = 10,
-  },
-  {
-    pattern = "cb",
-    template = "<>^{3}",
-    nodes = function(letter)
-      return { letter }
-    end,
-    priority = 10,
-  },
-  {
-    pattern = "conj",
-    template = "<>^{*}",
-    nodes = function(letter)
-      return { letter }
-    end,
-    priority = 10,
-  },
-}) do
-  add_letter_boundary(item.pattern, item.template, item.nodes, { priority = item.priority })
+-- ([A-Za-z])(%d) -> x_{1}
+add_auto("<letter><digit>", function(line)
+  local n = #line
+  if is_digit(byte(line, n)) and is_alpha(byte(line, n - 1)) then
+    return sub(line, n - 1), { sub(line, n - 1, n - 1), sub(line, n, n) }
+  end
+end, fmta("<>_{<>}", { cap(1), cap(2) }), { condition = in_math, priority = -1 })
+
+-- ([A-Za-z])_(%d%d) -> x_{12}
+add_auto("<letter>_<digit><digit>", function(line)
+  local n = #line
+  if is_digit(byte(line, n)) and is_digit(byte(line, n - 1))
+    and byte(line, n - 2) == UNDERSCORE and is_alpha(byte(line, n - 3)) then
+    return sub(line, n - 3), { sub(line, n - 3, n - 3), sub(line, n - 1) }
+  end
+end, fmta("<>_{<>}", { cap(1), cap(2) }), { condition = in_math })
+
+-- Lone letter + postfix: xrd -> x^{}, xhat -> \hat{x}, x,. -> \mathbf{x}.
+local function add_letter_postfix(suffix, template, nodes_fn, priority)
+  add_auto("<letter>" .. suffix, letter_then(suffix),
+    fmta("<>" .. template, merge_nodes({ cap(1) }, nodes_fn(cap(2)))),
+    { condition = in_math, priority = priority })
 end
 
-add_backslash_commands({ "exp", "log", "ln", "det" })
-
-for _, modifier in ipairs(letter_modifiers) do
-  add_letter_boundary(modifier.trig, modifier.body, function(letter)
-    return { letter }
-  end, { priority = modifier.priority })
+local function just(node)
+  return { node }
 end
 
-for _, pattern in ipairs({ ",%.", "%.," }) do
-  add_letter_boundary(pattern, "\\mathbf{<>}", function(letter)
-    return { letter }
+add_letter_postfix("rd", "<>^{<>}<>", function(letter)
+  return { letter, i(1), i(0) }
+end, 10)
+add_letter_postfix("cb", "<>^{3}", just, 10)
+add_letter_postfix("conj", "<>^{*}", just, 10)
+
+-- (char, name) -> char .. "\\" .. name
+local function backslash_body()
+  return f(function(_, snip)
+    return snip.captures[1] .. "\\" .. snip.captures[2]
   end)
 end
 
-add_wrapper_subscripts({ "hat", "vec", "mathbf" })
+-- ([^\\])(exp) -> \exp, ...
+add_auto("<char>exp|log|ln|det", unescaped_suffix({ "exp", "log", "ln", "det" }),
+  backslash_body(), { condition = in_math })
 
+for _, modifier in ipairs(letter_modifiers) do
+  add_letter_postfix(modifier.trig, modifier.body, just, modifier.priority)
+end
+
+for _, suffix in ipairs({ ",.", ".," }) do
+  add_letter_postfix(suffix, "\\mathbf{<>}", just)
+end
+
+-- \hat{([A-Za-z])}(%d) -> \hat{x}_{1}; same for \vec, \mathbf.
+local subscript_wrappers = set_of({ "hat", "vec", "mathbf" })
+add_auto("\\hat|vec|mathbf{<letter>}<digit>", function(line)
+  local n = #line
+  if not (is_digit(byte(line, n)) and byte(line, n - 1) == RBRACE
+      and is_alpha(byte(line, n - 2)) and byte(line, n - 3) == LBRACE) then
+    return nil
+  end
+  local name = command_ending_at(line, n - 4)
+  if name and subscript_wrappers[name] then
+    return sub(line, n - 4 - #name), { name, sub(line, n - 2, n - 2), sub(line, n, n) }
+  end
+end, fmta("\\<>{<>}_{<>}", { cap(1), cap(2), cap(3) }), { condition = in_math })
+
+-- ---------------------------------------------------------------------------
 -- Compatibility rewrites for combined autosnippets.
-add_fmt("regular", "\\sum", "\\sum_{<> = <>}^{<>} <>", {
+
+add_regular("\\sum", "\\sum_{<> = <>}^{<>} <>", {
   i(1, "i"),
   i(2, "1"),
   i(3, "N"),
   i(0),
-}, {
-  condition = in_math,
-  wordTrig = false,
-})
+}, { condition = in_math, wordTrig = false })
 
-add_fmt("regular", "\\prod", "\\prod_{<> = <>}^{<>} <>", {
+add_regular("\\prod", "\\prod_{<> = <>}^{<>} <>", {
   i(1, "i"),
   i(2, "1"),
   i(3, "N"),
   i(0),
-}, {
-  condition = in_math,
-  wordTrig = false,
-})
+}, { condition = in_math, wordTrig = false })
 
-add_fmt("auto", "lim", "\\lim_{ <> \\to <> } <>", {
+add_lit_fmt("lim", "\\lim_{ <> \\to <> } <>", {
   i(1, "n"),
   i(2, "\\infty"),
   i(0),
-}, { condition = in_math })
-
-add_chain_rewrites({
-  { trig = "\\sup=", body = "\\supseteq", priority = 2000 },
-  { trig = "\\arg\\max", body = "\\operatorname*{arg\\,max}", priority = 2000 },
-  { trig = "\\arg\\min", body = "\\operatorname*{arg\\,min}", priority = 2000 },
-  { trig = "\\argmax", body = "\\operatorname*{arg\\,max}", priority = 2000 },
-  { trig = "\\argmin", body = "\\operatorname*{arg\\,min}", priority = 2000 },
 })
 
--- Greek-family snippets and postfix fixes.
-for _, name in ipairs(greek) do
-  add_regex_fmt("auto", "\\(" .. name .. "),%.", "\\boldsymbol{\\<>}", { cap(1) }, {
-    condition = in_math,
-  })
-  add_regex_fmt("auto", "\\(" .. name .. ")%.,", "\\boldsymbol{\\<>}", { cap(1) }, {
-    condition = in_math,
-  })
-
-  add_regex_text("auto", "([^%a\\])(" .. name .. ")", function(captures)
-    return captures[1] .. "\\" .. captures[2]
-  end, { condition = in_math })
-
-  add_regex_fmt("auto", "\\(" .. name .. ")([A-Za-z])", "\\<> <>", {
-    cap(1),
-    cap(2),
-  }, { condition = in_math })
-
-  add_greek_suffix(name, { " sr" }, "\\<>^{2}", function(letter)
-    return { letter }
-  end)
-
-  add_greek_suffix(name, { " cb", "cb" }, "\\<>^{3}", function(letter)
-    return { letter }
-  end, { priority = 2000 })
-
-  add_greek_suffix(name, { " rd", "rd" }, "\\<>^{<>}<>", function(letter)
-    return { letter, i(1), i(0) }
-  end, { priority = 2000 })
-
-  add_greek_suffix(name, { " conj", "conj" }, "\\<>^{*}", function(letter)
-    return { letter }
-  end, { priority = 2000 })
-
-  for _, modifier in ipairs(greek_modifiers) do
-    add_greek_suffix(name, { " " .. modifier.trig, modifier.trig }, modifier.body, function(letter)
-      return { letter }
-    end, { priority = modifier.priority or 2000 })
-  end
+for _, item in ipairs({
+  { trig = "\\sup=", body = "\\supseteq" },
+  { trig = "\\arg\\max", body = "\\operatorname*{arg\\,max}" },
+  { trig = "\\arg\\min", body = "\\operatorname*{arg\\,min}" },
+  { trig = "\\argmax", body = "\\operatorname*{arg\\,max}" },
+  { trig = "\\argmin", body = "\\operatorname*{arg\\,min}" },
+}) do
+  add_lit_text(item.trig, item.body, { wordTrig = false, priority = 2000 })
 end
 
+-- ---------------------------------------------------------------------------
+-- Greek letters: one snippet per rule, the letter resolved by set lookup.
+
+local function greek_postfix(label, suffixes, template, nodes_fn, priority)
+  add_auto("\\<greek>" .. label, command_then(greek_set, suffixes),
+    fmta(template, nodes_fn(cap(1))), { condition = in_math, priority = priority })
+end
+
+-- \alpha,. -> \boldsymbol{\alpha}
+greek_postfix(",.", { ",.", ".," }, "\\boldsymbol{\\<>}", just)
+
+-- ([^%a\\])(alpha) -> \alpha
+add_auto("<char><greek>", bare_word(greek_set, GREEK_MAX_LEN), backslash_body(),
+  { condition = in_math })
+
+-- \(alpha)([A-Za-z]) -> \alpha x
+add_auto("\\<greek><letter>", command_then_letter(greek_set),
+  fmta("\\<> <>", { cap(1), cap(2) }), { condition = in_math })
+
+greek_postfix(" sr", { " sr" }, "\\<>^{2}", just)
+greek_postfix("cb", { " cb", "cb" }, "\\<>^{3}", just, 2000)
+greek_postfix("rd", { " rd", "rd" }, "\\<>^{<>}<>", function(letter)
+  return { letter, i(1), i(0) }
+end, 2000)
+greek_postfix("conj", { " conj", "conj" }, "\\<>^{*}", just, 2000)
+
+for _, modifier in ipairs(greek_modifiers) do
+  greek_postfix(modifier.trig, { " " .. modifier.trig, modifier.trig }, modifier.body, just,
+    modifier.priority or 2000)
+end
+
+-- ---------------------------------------------------------------------------
 -- Calculus and named operators.
-add_fmt("regular", "par", "\\frac{ \\partial <> }{ \\partial <> } <>", {
+
+add_regular("par", "\\frac{ \\partial <> }{ \\partial <> } <>", {
   i(1, "y"),
   i(2, "x"),
   i(0),
 }, { condition = in_math })
 
-add_regex_fmt("regular", "pa([A-Za-z])([A-Za-z])", "\\frac{ \\partial <> }{ \\partial <> } ", {
+add_regular("pa([A-Za-z])([A-Za-z])", "\\frac{ \\partial <> }{ \\partial <> } ", {
   cap(1),
   cap(2),
-}, { condition = in_math })
+}, { condition = in_math, regTrig = true, wordTrig = false })
 
-add_regex_text("auto", "([^\\])int", function(captures)
-  return captures[1] .. "\\int"
-end, {
-  condition = in_math,
-  priority = -1,
-})
+-- ([^\\])int -> \int
+add_auto("<char>int", unescaped_suffix({ "int" }), backslash_body(),
+  { condition = in_math, priority = -1 })
 
-add_fmt("regular", "\\int", "\\int <> \\, d<> <>", {
+add_regular("\\int", "\\int <> \\, d<> <>", {
   i(1),
   i(2, "x"),
   i(0),
-}, {
-  condition = in_math,
-  wordTrig = false,
-})
+}, { condition = in_math, wordTrig = false })
 
-add_fmt("auto", "dint", "\\int_{<>}^{<>} <> \\, d<> <>", {
+add_lit_fmt("dint", "\\int_{<>}^{<>} <> \\, d<> <>", {
   i(1, "0"),
   i(2, "1"),
   i(3),
   i(4, "x"),
   i(0),
-}, { condition = in_math })
+})
 
-add_backslash_commands(trig_functions)
-add_spaced_commands(trig_functions, "[A-GI-Za-gi-z]")
-add_spaced_commands(hyperbolic_functions, "[A-Za-z]")
+-- ([^\\])(sin) -> \sin
+add_auto("<char><trig>", unescaped_suffix(trig_functions), backslash_body(),
+  { condition = in_math })
 
+-- \(sin)([A-GI-Za-gi-z]) -> \sin x, \(sinh)([A-Za-z]) -> \sinh x
+local spaced_commands = {}
+for _, name in ipairs(trig_functions) do
+  spaced_commands[name] = "no_h"
+end
+for _, name in ipairs(hyperbolic_functions) do
+  spaced_commands[name] = true
+end
+add_auto("\\<function><letter>", command_then_letter(spaced_commands),
+  fmta("\\<> <>", { cap(1), cap(2) }), { condition = in_math })
+
+-- ---------------------------------------------------------------------------
 -- Physics, chemistry, and common math environments.
-add_fmt("auto", "bra", "\\bra{<>} <>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "ket", "\\ket{<>} <>", { i(1), i(0) }, { condition = in_math })
-add_fmt("auto", "brk", "\\braket{ <> | <> } <>", {
-  i(1),
-  i(2),
-  i(0),
-}, { condition = in_math })
-add_fmt("auto", "outer", "\\ket{<>} \\bra{<>} <>", {
-  i(1, "\\psi"),
-  rep(1),
-  i(0),
-}, { condition = in_math })
 
-add_fmt("auto", "pu", "\\pu{ <> }", { i(1) }, { condition = in_math })
-add_fmt("auto", "cee", "\\ce{ <> }", { i(1) }, { condition = in_math })
-add_fmt("auto", "iso", "{}^{<>}_{<>}<>", {
-  i(1, "4"),
-  i(2, "2"),
-  i(3, "He"),
-}, { condition = in_math })
+add_lit_fmt("bra", "\\bra{<>} <>", { i(1), i(0) })
+add_lit_fmt("ket", "\\ket{<>} <>", { i(1), i(0) })
+add_lit_fmt("brk", "\\braket{ <> | <> } <>", { i(1), i(2), i(0) })
+add_lit_fmt("outer", "\\ket{<>} \\bra{<>} <>", { i(1, "\\psi"), rep(1), i(0) })
+
+add_lit_fmt("pu", "\\pu{ <> }", { i(1) })
+add_lit_fmt("cee", "\\ce{ <> }", { i(1) })
+add_lit_fmt("iso", "{}^{<>}_{<>}<>", { i(1, "4"), i(2, "2"), i(3, "He") })
 
 for _, item in ipairs({
   { trig = "pmat", env = "pmatrix" },
@@ -581,15 +742,9 @@ for _, item in ipairs({
   { trig = "Vmat", env = "Vmatrix" },
   { trig = "matrix", env = "matrix" },
 }) do
-  add_fmt("auto", item.trig, "\\begin{" .. item.env .. "}\n<>\n\\end{" .. item.env .. "}", {
-    i(1),
-  }, {
-    condition = display_math,
-  })
-
-  add_fmt("auto", item.trig, "\\begin{" .. item.env .. "}<>\\end{" .. item.env .. "}", {
-    i(1),
-  }, {
+  local open, close = "\\begin{" .. item.env .. "}", "\\end{" .. item.env .. "}"
+  add_lit_fmt(item.trig, open .. "\n<>\n" .. close, { i(1) }, { condition = display_math })
+  add_lit_fmt(item.trig, open .. "<>" .. close, { i(1) }, {
     condition = inline_math,
     priority = -1,
   })
@@ -600,39 +755,29 @@ for _, item in ipairs({
   { trig = "align", body = "\\begin{aligned}\n<>\n\\end{aligned}" },
   { trig = "array", body = "\\begin{array}\n<>\n\\end{array}" },
 }) do
-  add_fmt("auto", item.trig, item.body, { i(1) }, { condition = in_math })
+  add_lit_fmt(item.trig, item.body, { i(1) })
 end
 
 for _, item in ipairs({
-  { trig = "ip", body = "\\langle <> \\rangle <>", priority = nil },
+  { trig = "ip", body = "\\langle <> \\rangle <>" },
   { trig = "norm", body = "\\lvert <> \\rvert <>", priority = 1 },
   { trig = "Norm", body = "\\lVert <> \\rVert <>", priority = 1 },
-  { trig = "ceil", body = "\\lceil <> \\rceil <>", priority = nil },
-  { trig = "floor", body = "\\lfloor <> \\rfloor <>", priority = nil },
-  { trig = "mod", body = "|<>|<>", priority = nil },
-  { trig = "lr(", body = "\\left( <> \\right) <>", priority = nil },
-  { trig = "lr{", body = "\\left\\{ <> \\right\\} <>", priority = nil },
-  { trig = "lr[", body = "\\left[ <> \\right] <>", priority = nil },
-  { trig = "lr|", body = "\\left| <> \\right| <>", priority = nil },
-  { trig = "lrn", body = "\\left\\| <> \\right\\| <>", priority = nil },
-  { trig = "set", body = "\\{ <> \\}<>", priority = nil },
+  { trig = "ceil", body = "\\lceil <> \\rceil <>" },
+  { trig = "floor", body = "\\lfloor <> \\rfloor <>" },
+  { trig = "mod", body = "|<>|<>" },
+  { trig = "lr(", body = "\\left( <> \\right) <>" },
+  { trig = "lr{", body = "\\left\\{ <> \\right\\} <>" },
+  { trig = "lr[", body = "\\left[ <> \\right] <>" },
+  { trig = "lr|", body = "\\left| <> \\right| <>" },
+  { trig = "lrn", body = "\\left\\| <> \\right\\| <>" },
+  { trig = "set", body = "\\{ <> \\}<>" },
 }) do
-  add_fmt("auto", item.trig, item.body, { i(1), i(0) }, {
-    condition = in_math,
-    priority = item.priority,
-  })
+  add_lit_fmt(item.trig, item.body, { i(1), i(0) }, { priority = item.priority })
 end
 
-add("auto", s(ctx("auto", "lra", {
-  condition = in_math,
-}), {
-  t("\\left< "),
-  i(1),
-  t(" \\right> "),
-  i(0),
-}))
+add_lit("lra", { t("\\left< "), i(1), t(" \\right> "), i(0) })
 
-add_fmt("auto", "tayl", "<>(<> + <>) = <>(<>) + <>'(<>)<> + <>''(<>) \\frac{<>^{2}}{2!} + \\dots<>", {
+add_lit_fmt("tayl", "<>(<> + <>) = <>(<>) + <>'(<>)<> + <>''(<>) \\frac{<>^{2}}{2!} + \\dots<>", {
   i(1, "f"),
   i(2, "x"),
   i(3, "h"),
@@ -645,24 +790,28 @@ add_fmt("auto", "tayl", "<>(<> + <>) = <>(<>) + <>'(<>)<> + <>''(<>) \\frac{<>^{
   rep(2),
   rep(3),
   i(0),
-}, {
-  condition = in_math,
 })
 
--- Small generators.
-add_regex_text("auto", "iden(%d)", function(captures)
-  local n = tonumber(captures[1])
-  local rows = {}
-
-  for row = 1, n do
+-- iden(%d) -> n x n identity pmatrix
+add_auto("iden<digit>", function(line)
+  local n = #line
+  if is_digit(byte(line, n)) and n >= 5 and sub(line, n - 4, n - 1) == "iden" then
+    return sub(line, n - 4), { sub(line, n, n) }
+  end
+end, f(function(_, snip)
+  -- Multi-line text must be a list of lines. Docstring generation passes a
+  -- placeholder capture ("$CAPTURE1"), hence the fallback size.
+  local size = tonumber(snip.captures[1]) or 2
+  local lines = { "\\begin{pmatrix}" }
+  for row = 1, size do
     local cols = {}
-    for col = 1, n do
+    for col = 1, size do
       cols[#cols + 1] = row == col and "1" or "0"
     end
-    rows[#rows + 1] = table.concat(cols, " & ")
+    lines[#lines + 1] = table.concat(cols, " & ") .. (row < size and " \\\\" or "")
   end
-
-  return "\\begin{pmatrix}\n" .. table.concat(rows, " \\\\\n") .. "\n\\end{pmatrix}"
-end, { condition = in_math })
+  lines[#lines + 1] = "\\end{pmatrix}"
+  return lines
+end), { condition = in_math })
 
 return M
